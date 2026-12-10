@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "made_for": "f1bb66f353cf67f2aa4665293fc75c8d91186fc7",
+  "made_for": "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be",
   "entries": [
     {
       "id": "capability:registries",
@@ -617,6 +617,10 @@
     {
       "id": "method:ClientReloadListeners::add_listener",
       "hash": "453b7863a7a3d8bf064c9c398573587f"
+    },
+    {
+      "id": "method:ConfigFiles::delete",
+      "hash": "5eb2cd9a62343870a701c2498714a8fd"
     },
     {
       "id": "method:ConfigFiles::list",
@@ -2206,7 +2210,7 @@
     },
     {
       "id": "type:client::hud_layout::PoseOp",
-      "hash": "b3a73780bdd4d764394eaa29349efbf2",
+      "hash": "3286c8817f11b2d35ff27d912b03a102",
       "impls": [
         "Clone",
         "Copy",

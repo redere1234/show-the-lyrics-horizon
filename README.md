@@ -5,11 +5,11 @@
 
   **Letras sincronizadas, música propia y estilo dentro de Minecraft.**
 
-  [![Versión](https://img.shields.io/badge/Horizon-1.14.3-7c3aed?style=for-the-badge)](horizon-mod.toml)
+  [![Versión](https://img.shields.io/badge/Horizon-1.14.4-7c3aed?style=for-the-badge)](horizon-mod.toml)
   [![Último commit](https://img.shields.io/github/last-commit/redere1234/show-the-lyrics-horizon?style=for-the-badge)](https://github.com/redere1234/show-the-lyrics-horizon/commits/main)
   [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-22c55e?style=for-the-badge)](LICENSE)
 
-  <a href="https://github.com/redere1234/show-the-lyrics-horizon/releases/download/v1.14.3/musica-1.14.3.hmod">Descargar mod 1.14.3</a>
+  <a href="https://github.com/redere1234/show-the-lyrics-horizon/releases/download/v1.14.3/musica-1.14.3.hmod">Descargar mod 1.14.4</a>
   ·
   <a href="#complemento-necesario-mi-música">Instalar Mi Música</a>
   ·
@@ -84,6 +84,10 @@ MiMusica/
 - Listas propias: en el menú (`J`), pestaña **Listas**, crea tus listas, añade canciones con `+` y ordénalas; `Y` cambia la lista que suena.
 - `O` saca una foto.
 - Compilado para Horizon `f1bb66f` (Nightly 2026-11-22). La versión de `Cargo.toml` coincide con la del mod.
+
+## Novedades de la versión 1.14.4
+
+- Actualizado a la última versión de Horizon (Nightly 2026-12-06, build `11cd443`). Sin cambios de funciones respecto a 1.14.3.
 
 ## Novedades de la versión 1.14.1
 
