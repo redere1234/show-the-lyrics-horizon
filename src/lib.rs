@@ -12,13 +12,20 @@
 //! - `assets/musica/letras/<n>.lrc` holds a song's synced lyrics (`[mm:ss.xx]line`).
 //!
 //! Keys (Options > Controls, "Show the Lyrics Horizon"): M play/stop, N next, B previous,
-//! K show/hide lyrics.
+//! K show/hide lyrics, Y changes the playlist that plays.
+//!
+//! Playlists ("Mis listas", the menu's Listas tab): your own lists of songs, kept in
+//! `horizon-mod-data/musica/listas.txt` (see `playlists`). When one is in use, next, previous,
+//! shuffle, repeat and the song after each one only take its songs, in its order.
 //!
 //! License: MIT (see LICENSE).
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use mod_api::*;
+
+pub mod playlists;
+use playlists::Playlists;
 
 const ID: &str = "musica";
 /// Song slots declared in sounds.json.
@@ -464,6 +471,7 @@ impl ClientReloadListener for SongFiles {
             let mut lib = lock(&LIBRARY);
             lib.slots = slots;
             lib.durations = durations;
+            lib.refresh_slots();
         }))
     }
 }
@@ -479,7 +487,7 @@ impl ClientReloadListener for NameFiles {
                 }
             }
         }
-        Ok(<dyn ReloadApply>::new(move || lock(&LIBRARY).names = names))
+        Ok(<dyn ReloadApply>::new(move || { let mut lib = lock(&LIBRARY); lib.names = names; lib.refresh_slots(); }))
     }
 }
 
@@ -495,7 +503,7 @@ impl ClientReloadListener for LyricFiles {
                 }
             }
         }
-        Ok(<dyn ReloadApply>::new(move || lock(&LIBRARY).lyrics = lyrics))
+        Ok(<dyn ReloadApply>::new(move || { let mut lib = lock(&LIBRARY); lib.lyrics = lyrics; lib.refresh_slots(); }))
     }
 }
 
@@ -508,7 +516,7 @@ impl ClientReloadListener for InfoFiles {
                 info.insert(n, parse_info(&String::from_utf8_lossy(bytes)));
             }
         }
-        Ok(<dyn ReloadApply>::new(move || lock(&LIBRARY).info = info))
+        Ok(<dyn ReloadApply>::new(move || { let mut lib = lock(&LIBRARY); lib.info = info; lib.refresh_slots(); }))
     }
 }
 
@@ -524,7 +532,33 @@ impl ClientReloadListener for RhythmFiles {
                 }
             }
         }
-        Ok(<dyn ReloadApply>::new(move || lock(&LIBRARY).energy = energy))
+        Ok(<dyn ReloadApply>::new(move || { let mut lib = lock(&LIBRARY); lib.energy = energy; lib.refresh_slots(); }))
+    }
+}
+
+impl Library {
+    /// The songs are the slots any small file names (nombres, letras, ritmo, info): the
+    /// .ogg files themselves are never read, so slow PCs never copy the whole music folder
+    /// into the mod's memory. The length comes from the rhythm file (one digit per 50 ms).
+    fn refresh_slots(&mut self) {
+        let mut slots: Vec<u32> = self
+            .names
+            .keys()
+            .chain(self.lyrics.keys())
+            .chain(self.energy.keys())
+            .chain(self.info.keys())
+            .copied()
+            .filter(|n| (1..=SLOTS).contains(n))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        self.slots = slots;
+        self.durations = self
+            .energy
+            .iter()
+            .filter(|(_, e)| e.level.len() > 20)
+            .map(|(&n, e)| (n, e.level.len() as i64 * 50))
+            .collect();
     }
 }
 
@@ -578,7 +612,7 @@ pub fn settings() -> Vec<SettingSpec> {
             0,
         )
         .tooltip(tip("rhythm_source")),
-        SettingSpec::choice("visualizer", k("visualizer"), [k("vis.off"), k("vis.top"), k("vis.bottom")], 2)
+        SettingSpec::choice("visualizer", k("visualizer"), [k("vis.off"), k("vis.top"), k("vis.bottom")], 0)
             .tooltip(tip("visualizer")),
         SettingSpec::toggle("title_no_lyrics", k("title_no_lyrics"), true).tooltip(tip("title_no_lyrics")),
         SettingSpec::choice("lyrics_font", k("lyrics_font"), FONT_KEYS.iter().map(|s| k(&format!("font.{s}"))).collect::<Vec<_>>(), 0)
@@ -748,6 +782,26 @@ struct Player {
     old: Vec<(SoundRef, u64)>,
     /// Lyric delay for one song, changed live with the , and . keys (ms, + shows sooner).
     pub song_offset: BTreeMap<u32, i64>,
+    /// Your playlists, read from their file on the first tick.
+    pub lists: Playlists,
+    lists_state: ListsState,
+    /// The song playing isn't in the play order (a list was just chosen, or a song outside the
+    /// list was picked): the next one is the order's first.
+    fresh: bool,
+    /// What the playlist has to say, shown once the next song starts.
+    note: Option<String>,
+    /// The last thing said about the list in use (list, songs missing), so it is said once.
+    warned: Option<(usize, usize)>,
+}
+
+/// Whether the playlists file was read.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum ListsState {
+    #[default]
+    Unread,
+    Read,
+    /// It couldn't be read (at this tick): nothing is saved over it until it is.
+    Failed(u64),
 }
 
 /// How long the change of song takes (ticks): the old one fades out as the new one fades in.
@@ -785,24 +839,148 @@ impl Player {
         self.seed >> 33
     }
 
-    /// The play order over the songs found, shuffled when asked.
+    /// The play order over the songs that can play (the list in use, or all), shuffled when asked.
     fn rebuild_order(&mut self, all: &[Song], shuffle: bool) {
+        let pool = self.pool(all);
+        self.order_from(pool, shuffle);
+    }
+
+    fn order_from(&mut self, pool: Vec<u32>, shuffle: bool) {
         let current = self.now.as_ref().map(|p| p.song.slot);
-        self.order = all.iter().map(|s| s.slot).collect();
+        self.order = pool;
         if shuffle {
-            for i in (1..self.order.len()).rev() {
-                let j = (self.random() % (i as u64 + 1)) as usize;
-                self.order.swap(i, j);
-            }
+            let mut order = std::mem::take(&mut self.order);
+            playlists::shuffle(&mut order, || self.random());
+            self.order = order;
         }
+        self.fresh = false;
         if let Some(slot) = current {
-            if let Some(i) = self.order.iter().position(|&s| s == slot) {
-                self.index = i;
+            match self.order.iter().position(|&s| s == slot) {
+                Some(i) => self.index = i,
+                None => {
+                    self.index = 0;
+                    self.fresh = true;
+                }
             }
         }
         if self.index >= self.order.len() {
             self.index = 0;
         }
+    }
+
+    /// The slots that can play now: the list in use, in its order, or every song. A list with
+    /// none of its songs in the pack falls back to every song, and says so.
+    fn pool(&mut self, all: &[Song]) -> Vec<u32> {
+        let every = || all.iter().map(|s| s.slot).collect::<Vec<u32>>();
+        let Some(i) = self.lists.active else {
+            self.warned = None;
+            return every();
+        };
+        let Some(list) = self.lists.lists.get(i) else {
+            self.lists.active = None;
+            return every();
+        };
+        let library: Vec<(u32, String)> = all.iter().map(|s| (s.slot, s.name.clone())).collect();
+        let (slots, missing) = playlists::pool(list, &library);
+        let name = list.name.clone();
+        if slots.is_empty() {
+            if !all.is_empty() && self.warned != Some((i, usize::MAX)) {
+                self.warned = Some((i, usize::MAX));
+                self.note = Some(if list.songs.is_empty() {
+                    format!("La lista «{name}» está vacía: suenan todas las canciones")
+                } else {
+                    format!("Las canciones de «{name}» no están en el paquete: suenan todas")
+                });
+            }
+            return every();
+        }
+        if missing > 0 && self.warned != Some((i, missing)) {
+            self.note = Some(format!("Lista «{name}»: {missing} canción(es) no están en el paquete y se saltan"));
+        }
+        self.warned = Some((i, missing));
+        slots
+    }
+
+    /// Reads the playlists file the first time (and again a while after a failed read).
+    fn ensure_lists(&mut self, host: &dyn ClientHost) {
+        match self.lists_state {
+            ListsState::Read => return,
+            ListsState::Failed(at) if self.tick < at + 200 => return,
+            _ => {}
+        }
+        let read = ConfigPath::new(playlists::FILE).and_then(|p| host.data_files().read(&p));
+        match read {
+            Ok(bytes) => {
+                self.lists = Playlists::parse(&String::from_utf8_lossy(&bytes));
+                self.lists_state = ListsState::Read;
+            }
+            Err(ConfigFileError::NotFound) => self.lists_state = ListsState::Read,
+            Err(_) => {
+                if self.lists_state == ListsState::Unread {
+                    self.toast("No se pudieron leer tus listas; lo intento otra vez en un momento");
+                }
+                self.lists_state = ListsState::Failed(self.tick);
+            }
+        }
+    }
+
+    /// Whether the lists can be changed now (their file was read, so nothing is lost).
+    fn lists_ready(&mut self, host: &dyn ClientHost) -> bool {
+        self.ensure_lists(host);
+        if self.lists_state != ListsState::Read {
+            self.toast("Tus listas aún no se pudieron leer; espera un momento");
+            return false;
+        }
+        true
+    }
+
+    /// Writes the lists to their file; `reorder` makes the play order again from the list in
+    /// use (otherwise the next song notices on its own when the list's songs changed).
+    fn lists_changed(&mut self, host: &dyn ClientHost, reorder: bool) {
+        if self.lists_state == ListsState::Read {
+            let text = self.lists.serialize();
+            let saved = ConfigPath::new(playlists::FILE).and_then(|p| host.data_files().write(&p, text.as_bytes()));
+            if saved.is_err() {
+                self.toast("No se pudieron guardar tus listas: duran hasta que cierres el juego");
+            }
+        }
+        if !reorder {
+            return;
+        }
+        let all = songs();
+        self.rebuild_order(&all, host.setting_bool("shuffle").unwrap_or(false));
+    }
+
+    /// Plays list `which` (None: all the songs) from now on.
+    fn use_list(&mut self, host: &dyn ClientHost, which: Option<usize>) {
+        self.lists.active = which.filter(|&i| i < self.lists.lists.len());
+        self.warned = None;
+        self.lists_changed(host, true);
+        let text = match self.lists.active.and_then(|i| self.lists.lists.get(i)) {
+            Some(l) => format!("Lista: {}", l.name),
+            None => "Lista: todas las canciones".to_string(),
+        };
+        match self.note.take() {
+            Some(n) => self.toast(&n),
+            None => self.toast(&text),
+        }
+    }
+
+    /// The Y key: the next list (all the songs, then each list, round again).
+    fn cycle_list(&mut self, host: &dyn ClientHost) {
+        if !self.lists_ready(host) {
+            return;
+        }
+        if self.lists.lists.is_empty() {
+            self.toast("Aún no tienes listas: créalas en el menú (J), pestaña Listas");
+            return;
+        }
+        let next = match self.lists.active {
+            None => Some(0),
+            Some(i) if i + 1 < self.lists.lists.len() => Some(i + 1),
+            Some(_) => None,
+        };
+        self.use_list(host, next);
     }
 
     fn stop(&mut self, host: &dyn ClientHost) {
@@ -867,16 +1045,25 @@ impl Player {
     }
 
     fn play_index(&mut self, host: &dyn ClientHost, all: &[Song]) {
-        self.release(host, FADE_OUT_TICKS);
+        self.fresh = false;
         let Some(&slot) = self.order.get(self.index) else {
+            self.release(host, FADE_OUT_TICKS);
             self.toast(NO_SONGS);
             return;
         };
-        let Some(song) = all.iter().find(|s| s.slot == slot).cloned() else { return };
+        let Some(song) = all.iter().find(|s| s.slot == slot).cloned() else {
+            self.release(host, FADE_OUT_TICKS);
+            return;
+        };
+        self.play_song(host, song);
+    }
+
+    fn play_song(&mut self, host: &dyn ClientHost, song: Song) {
+        self.release(host, FADE_OUT_TICKS);
         // At the listener, on the jukebox mixer: the game's Music slider doesn't touch it
         // (it plays with Music at 0), and the sound engine pauses it with the game when
         // Escape opens the pause menu, then carries on from the same spot.
-        let mut play = SoundPlay::ui(&format!("{ID}:cancion.{slot}"));
+        let mut play = SoundPlay::ui(&format!("{ID}:cancion.{}", song.slot));
         play.source = SoundSource::Records;
         let smooth = host.setting_bool("crossfade").unwrap_or(true) && !self.old.is_empty();
         play.volume = if smooth { (Self::volume(host) * 0.05).max(0.01) } else { Self::volume(host) };
@@ -894,19 +1081,30 @@ impl Player {
             self.toast("Esta canción no tiene letra: búscala en PREPARAR_CANCIONES.bat");
         }
         let _ = check;
+        if let Some(n) = self.note.take() {
+            self.toast(&n);
+        }
     }
 
     fn step(&mut self, host: &dyn ClientHost, by: i64) {
         let all = songs();
         let shuffle = host.setting_bool("shuffle").unwrap_or(false);
-        if self.order.len() != all.len() {
-            self.rebuild_order(&all, shuffle);
+        // The songs that can play changed (the pack, or the list in use): a new order.
+        let pool = self.pool(&all);
+        let mut want = pool.clone();
+        want.sort_unstable();
+        let mut have = self.order.clone();
+        have.sort_unstable();
+        if want != have {
+            self.order_from(pool, shuffle);
         }
         if self.order.is_empty() {
             self.stop(host);
             self.toast(NO_SONGS);
             return;
         }
+        // Coming from a song outside the order: "next" is its first song.
+        let by = if std::mem::take(&mut self.fresh) && by > 0 { 0 } else { by };
         let n = self.order.len() as i64;
         self.index = (((self.index as i64 + by) % n + n) % n) as usize;
         self.play_index(host, &all);
@@ -927,6 +1125,11 @@ impl Player {
         if let Some(i) = self.order.iter().position(|&s| s == slot) {
             self.index = i;
             self.play_index(host, &all);
+        } else if let Some(song) = all.iter().find(|s| s.slot == slot).cloned() {
+            // Not in the list in use: it plays, then the list carries on from its start.
+            self.index = 0;
+            self.play_song(host, song);
+            self.fresh = true;
         }
     }
 
@@ -987,6 +1190,10 @@ impl Player {
     /// Called each client tick: follow the sound and move on when it ends.
     fn tick(&mut self, host: &dyn ClientHost) {
         self.tick += 1;
+        if let Some(e) = self.now.as_ref().and_then(|p| p.song.energy.as_ref()) {
+            e.work(1);
+        }
+        self.ensure_lists(host);
         if let Some((_, left)) = &mut self.toast {
             *left = left.saturating_sub(1);
             if *left == 0 {
@@ -1050,7 +1257,7 @@ impl Player {
                 {
                     p.ending = true;
                     let repeat = host.setting_choice("repeat").unwrap_or(0);
-                    let last = self.index + 1 >= self.order.len();
+                    let last = !self.fresh && self.index + 1 >= self.order.len();
                     self.release(host, 30);
                     match repeat {
                         1 => self.step(host, 0),
@@ -1062,7 +1269,7 @@ impl Player {
             _ => {
                 // It ended on its own: next one, as "repeat" says.
                 let repeat = host.setting_choice("repeat").unwrap_or(0);
-                let last = self.index + 1 >= self.order.len();
+                let last = !self.fresh && self.index + 1 >= self.order.len();
                 self.now = None;
                 self.floating.clear();
                 self.placed = None;
@@ -1107,7 +1314,27 @@ pub struct Rhythm {
     pub level: Vec<u8>,
     pub bass: Vec<u8>,
     /// Tempo found in windows of the song: (from frame, beat length in frames, first beat frame).
-    pub tempo: Vec<(usize, f32, f32)>,
+    pub tempo: TempoCell,
+}
+
+/// The tempo windows, worked out a few at a time while the song plays instead of all at
+/// once when the packs load (that took too long on slow PCs).
+#[derive(Default)]
+pub struct TempoCell(Mutex<(Vec<(usize, f32, f32)>, usize, bool)>);
+impl TempoCell {
+    pub fn done(t: Vec<(usize, f32, f32)>) -> Self {
+        TempoCell(Mutex::new((t, 0, true)))
+    }
+}
+impl Clone for TempoCell {
+    fn clone(&self) -> Self {
+        TempoCell(Mutex::new(lock(&self.0).clone()))
+    }
+}
+impl std::fmt::Debug for TempoCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TempoCell")
+    }
 }
 
 impl Rhythm {
@@ -1116,9 +1343,37 @@ impl Rhythm {
         let mut lines = text.split(|c| *c == b'\n').map(parse_energy).filter(|l| !l.is_empty());
         let level = lines.next().unwrap_or_default();
         let bass = lines.next().unwrap_or_default();
-        let mut r = Rhythm { level, bass, tempo: Vec::new() };
-        r.tempo = find_tempo(r.drive());
-        r
+        Rhythm { level, bass, tempo: TempoCell::default() }
+    }
+
+    /// Work out up to `windows` more tempo windows; cheap enough to call every tick.
+    pub fn work(&self, windows: usize) {
+        let mut t = lock(&self.tempo.0);
+        if t.2 {
+            return;
+        }
+        let e = self.drive();
+        for _ in 0..windows {
+            let from = t.1;
+            if from >= e.len() {
+                t.2 = true;
+                return;
+            }
+            let end = (from + 401).min(e.len());
+            let o: Vec<f32> = (from..end)
+                .map(|i| if i == 0 { 0.0 } else { (e[i] as f32 - e[i - 1] as f32).max(0.0) / 9.0 })
+                .collect();
+            // Same windows as find_tempo: 400 frames from `from`.
+            let win = if from == 0 { &o[..o.len().min(400)] } else { &o[..o.len().min(400)] };
+            if let Some((period, first)) = tempo_of(win) {
+                t.0.push((from, period, from as f32 + first));
+            }
+            if from + 400 >= e.len() {
+                t.2 = true;
+                return;
+            }
+            t.1 = from + 200;
+        }
     }
 
     /// What beats are found in: the bass when there is one.
@@ -1132,7 +1387,8 @@ impl Rhythm {
         if ms >= 0 {
             let f = ms as f32 / 50.0;
             let i = f as usize;
-            if let Some(&(_, period, first)) = self.tempo.iter().rev().find(|t| t.0 <= i) {
+            let tempo = lock(&self.tempo.0);
+            if let Some(&(_, period, first)) = tempo.0.iter().rev().find(|t| t.0 <= i) {
                 let x = (f - first) / period;
                 b.phase = x - x.floor();
                 b.count = x.floor();
@@ -1490,6 +1746,15 @@ fn tw(draw: &dyn DrawContext, text: &str) -> f32 {
 
 /// Gruesa: every letter drawn twice, a hair apart.
 static BOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 1.14.3: light drawing for slow PCs: whole words instead of letter by letter and no music
+/// bars. Turned on by itself when one frame of the HUD takes too long.
+static LITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 1.14.3: when the HUD was first drawn, and until when it rests (ms, host clock).
+static HUD_FIRST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+static HUD_REST_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+fn lite() -> bool {
+    LITE.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// How opaque the lyrics are (setting "lyrics_opacity"), as f32 bits.
 static LYRIC_ALPHA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 pub fn set_lyric_alpha(a: f32) {
@@ -1746,6 +2011,11 @@ fn paint_chars(
     alpha: f32,
     mut each: impl FnMut(usize) -> (f32, u32),
 ) {
+    if lite() {
+        let (dy, rgb) = each(0);
+        paint_zoom(draw, word, x, y + dy, scale, zoom, argb(rgb, alpha), true);
+        return;
+    }
     let w = tw(draw, word) * scale;
     let z = scale * zoom;
     let mut lx = x - (w * zoom - w) / 2.0;
@@ -1771,6 +2041,14 @@ fn paint_chars4(
     zoom: f32,
     mut each: impl FnMut(usize, char) -> (f32, f32, u32, f32, Option<char>),
 ) {
+    if lite() {
+        let c0 = word.chars().next().unwrap_or(' ');
+        let (dx, dy, rgb, a, _) = each(0, c0);
+        if a > 0.01 {
+            paint_zoom(draw, word, x + dx, y + dy, scale, zoom, argb(rgb, a), true);
+        }
+        return;
+    }
     let w = tw(draw, word) * scale;
     let z = scale * zoom;
     let mut lx = x - (w * zoom - w) / 2.0;
@@ -2413,8 +2691,10 @@ impl Musica {
             l
         };
 
-        // Now playing: a small box in a top corner, with a progress bar and little bars.
+        // Now playing: a small box in a top corner, with a progress bar (and little bars only
+        // when the music bars are turned on).
         let beat_now = energy.as_deref().map(|e| (e.level.as_slice(), (raw / 50) as usize));
+        let vis = if lite() { 0 } else { host.setting_choice("visualizer").unwrap_or(0) };
         if host.setting_bool("widget").unwrap_or(true) {
             let title = format!("{} {name}", if paused { "⏸" } else { "♪" });
             let time = if waiting {
@@ -2429,7 +2709,7 @@ impl Musica {
                     None => t,
                 }
             };
-            let bars_w = if beat_now.is_some() && !waiting && !paused { 30.0 } else { 0.0 };
+            let bars_w = if vis > 0 && beat_now.is_some() && !waiting && !paused { 30.0 } else { 0.0 };
             let tw = (tw(draw, &title).max(tw(draw, &time) + bars_w) + 10.0).clamp(90.0, (w - 4.0).max(90.0));
             let mut right = host.setting_choice("widget_corner").unwrap_or(0) == 1;
             let mut hidden = false;
@@ -2461,7 +2741,6 @@ impl Musica {
             }
         }
         // The big bars: a ripple from the middle, the music's loudness spreading out.
-        let vis = host.setting_choice("visualizer").unwrap_or(2);
         if let Some((e, i)) = beat_now.filter(|_| vis > 0 && !waiting) {
             let n = 25usize;
             let bw = 4.0;
@@ -2906,6 +3185,21 @@ mod menu {
         RhythmDown,
         RhythmUp,
         Visualizer,
+        // Listas
+        /// The "+" (or "✓") at the end of row `n` of the song list: in or out of the list.
+        AddRow(usize),
+        ListPrev,
+        ListNext,
+        NewList,
+        RenameList,
+        UseList,
+        UseAll,
+        DeleteList,
+        /// Row `n` of the list's songs (from its scroll): plays it from the list.
+        PlRow(usize),
+        PlUp(usize),
+        PlDown(usize),
+        PlDel(usize),
         Reset,
         Close,
     }
@@ -2919,18 +3213,22 @@ mod menu {
                 Lyrics | Mode | SizeDown | SizeUp | AlphaDown | AlphaUp | DistDown | DistUp | LinesDown | LinesUp | Place | Context | Layout | Facing => Some(1),
                 StyleDown | StyleUp | ColorDown | ColorUp | FontDown | FontUp | TtfDown | TtfUp | Boxed => Some(2),
                 FxDown | FxUp | SourceDown | SourceUp | RhythmDown | RhythmUp | Visualizer => Some(3),
+                AddRow(_) | ListPrev | ListNext | NewList | RenameList | UseList | UseAll | DeleteList | PlRow(_) | PlUp(_) | PlDown(_) | PlDel(_) => Some(LISTS),
                 _ => None,
             }
         }
     }
 
     const ROW_H: f32 = 18.0;
-    const STEP: f32 = 20.0;
     const GAP: f32 = 2.0;
     const OFF: [f32; 4] = [-5000.0, -5000.0, 1.0, 1.0];
-    const TABS: [&str; 4] = ["Música", "Letras", "Estilo", "Ritmo"];
-    const NTABS: usize = 4;
-    const TAB_ICONS: [&str; 4] = ["♫", "✎", "✦", "♥"];
+    const TABS: [&str; 5] = ["Música", "Letras", "Estilo", "Ritmo", "Listas"];
+    const NTABS: usize = 5;
+    const TAB_ICONS: [&str; 5] = ["♫", "✎", "✦", "♥", "☰"];
+    /// The playlists tab.
+    const LISTS: usize = 4;
+    /// The little "+" button at the end of each song row on the playlists tab.
+    const ADD_W: f32 = 16.0;
 
     /// The menu's colours (THEME_NAMES): border, background top and bottom, header top and
     /// bottom, accent, title text, soft text.
@@ -2984,6 +3282,78 @@ mod menu {
         tabs_y: f32,
         /// Where the style preview draws.
         preview: [[f32; 4]; 4],
+        /// Listas: the name box, the list being edited, its scroll, its rows and where they start.
+        name_field: Option<WidgetId>,
+        sel: usize,
+        pl_scroll: usize,
+        pl_rows: usize,
+        pl_top: f32,
+        /// The list "Borrar" was pressed once for (a second press deletes it).
+        confirm_delete: Option<usize>,
+        /// Songs in the list being edited, as last drawn (for the scroll).
+        pl_len: usize,
+        /// The pitch of the right panel's rows (20, closer on short screens).
+        step: f32,
+        /// Where the list's name box sits on the Listas tab.
+        name_rect: [f32; 4],
+        /// Each shown button's whole label, when what fits on it is shorter (for its tooltip).
+        full_labels: Vec<([f32; 4], String)>,
+    }
+
+    /// Each song's slot and name, for finding a list's songs.
+    fn library(all: &[Song]) -> Vec<(u32, String)> {
+        all.iter().map(|s| (s.slot, s.name.clone())).collect()
+    }
+
+    /// In a button label: splits the part that may be shortened from what is always kept
+    /// before it (a number) and after it (the ♫ marks): `prefix SEP body SEP suffix`.
+    pub const SEP: char = '\u{1}';
+    /// At the start of a button label: the row is the one playing (a ▶ drawn at its left edge).
+    pub const PLAYING: char = '\u{3}';
+
+    /// `prefix + body + suffix`, with `body` cut from the right and "…" put in its place until
+    /// it is at most `max` wide as `width` measures it (pixels, any script). The prefix (a
+    /// number) is always kept; the suffix only while some of the body still shows.
+    pub fn fit_parts(width: &dyn Fn(&str) -> f32, prefix: &str, body: &str, suffix: &str, max: f32) -> String {
+        let full = format!("{prefix}{body}{suffix}");
+        if width(&full) <= max {
+            return full;
+        }
+        let chars: Vec<char> = body.chars().collect();
+        for keep_suffix in [true, false] {
+            let end = if keep_suffix { suffix } else { "" };
+            for n in (1..chars.len()).rev() {
+                let cut: String = chars[..n].iter().collect();
+                let t = format!("{prefix}{}…{end}", cut.trim_end());
+                if width(&t) <= max {
+                    return t;
+                }
+            }
+        }
+        // Not even one letter fits: the prefix, cut itself if it must.
+        let p: Vec<char> = format!("{prefix}…").chars().collect();
+        for n in (0..=p.len()).rev() {
+            let t: String = p[..n].iter().collect();
+            if width(&t) <= max {
+                return t;
+            }
+        }
+        String::new()
+    }
+
+    /// `text` fitted into `max` pixels. A label made with [`SEP`] keeps its prefix and suffix.
+    pub fn fit_label(width: &dyn Fn(&str) -> f32, text: &str, max: f32) -> String {
+        let parts: Vec<&str> = text.split(SEP).collect();
+        match parts.as_slice() {
+            [p, b, s] => fit_parts(width, p, b, s, max),
+            [p, b] => fit_parts(width, p, b, "", max),
+            _ => fit_parts(width, "", text, "", max),
+        }
+    }
+
+    /// `text` with the label markers taken out.
+    pub fn plain_label(text: &str) -> String {
+        text.chars().filter(|c| *c != SEP && *c != PLAYING).collect()
     }
 
     /// Lower case without accents, for searching.
@@ -3040,6 +3410,53 @@ mod menu {
         kw + ww + 6.0
     }
 
+    #[cfg(test)]
+    mod layout_tests {
+        use super::*;
+
+        fn overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+            a[0] < b[0] + b[2] - 0.01 && b[0] < a[0] + a[2] - 0.01 && a[1] < b[1] + b[3] - 0.01 && b[1] < a[1] + a[3] - 0.01
+        }
+
+        /// Never shown at once: the world rows and the screen rows share a line.
+        fn exclusive(a: Act, b: Act) -> bool {
+            use Act::*;
+            let world = |x: Act| matches!(x, DistDown | DistUp | LinesDown | LinesUp);
+            let screen = |x: Act| matches!(x, Place | Context);
+            (world(a) && screen(b)) || (world(b) && screen(a))
+        }
+
+        #[test]
+        fn nothing_overlaps_at_common_gui_sizes() {
+            // GUI sizes: 1920x1080 at scale 2, 3 and 4; 1366x768 at 3; 1280x720 at 2 and 3; 1600x900 at 3.
+            for size in [[960.0, 540.0], [640.0, 360.0], [480.0, 270.0], [455.0, 256.0], [640.0, 360.0], [426.0, 240.0], [533.0, 300.0]] {
+                let mut m = Menu::default();
+                m.layout(size);
+                let [w, h] = size;
+                assert!(m.left[1] - 14.0 >= 3.0, "title off the top at {size:?}");
+                assert!(m.left[1] + m.left[3] + 14.0 <= h, "key chips off the bottom at {size:?}");
+                assert!(m.right[0] + m.right[2] <= w);
+                let right: Vec<(Act, [f32; 4])> = m.acts.iter().filter(|(_, _, r)| r[0] >= m.right[0]).map(|(_, a, r)| (*a, *r)).collect();
+                for (i, (a, ra)) in right.iter().enumerate() {
+                    assert!(ra[1] + ra[3] <= m.right[1] + m.right[3], "{a:?} below the panel at {size:?}");
+                    assert!(ra[0] + ra[2] <= m.right[0] + m.right[2] + 0.01, "{a:?} past the panel at {size:?}");
+                    for (b, rb) in &right[i + 1..] {
+                        let same_tab = a.tab().is_none() || b.tab().is_none() || a.tab() == b.tab();
+                        if same_tab && !exclusive(*a, *b) && !(matches!(a, Act::Reset) && matches!(b, Act::Close)) {
+                            assert!(!overlap(*ra, *rb), "{a:?} {ra:?} overlaps {b:?} {rb:?} at {size:?}");
+                        }
+                    }
+                }
+                // The name box sits in the grid, clear of its buttons.
+                for (_, a, r) in &m.acts {
+                    if matches!(a, Act::NewList | Act::RenameList) {
+                        assert!(!overlap(m.name_rect, *r), "name box overlaps {a:?} at {size:?}");
+                    }
+                }
+            }
+        }
+    }
+
     impl Menu {
         /// The menu opens: from the top, with the song list fresh.
         pub fn opened(&mut self) {
@@ -3053,6 +3470,30 @@ mod menu {
             self.scroll = (self.scroll as i64 + by).clamp(0, max.max(0)) as usize;
         }
 
+        /// The mouse wheel: the list's songs when it is over them, else the song list.
+        pub fn scroll_at(&mut self, at: [f32; 2], by: i64) {
+            if self.tab == LISTS && at[0] >= self.right[0] {
+                self.pl_scroll_by(by);
+            } else {
+                self.scroll_by(by);
+            }
+        }
+
+        fn pl_scroll_by(&mut self, by: i64) {
+            let max = self.pl_len.saturating_sub(self.pl_rows) as i64;
+            self.pl_scroll = (self.pl_scroll as i64 + by).clamp(0, max.max(0)) as usize;
+        }
+
+        /// The Listas buttons in thirds are too narrow for words: icons, with tooltips.
+        fn narrow_lists(&self) -> bool {
+            (self.right[2] - 12.0 - GAP * 2.0) / 3.0 < 62.0
+        }
+
+        /// Adding to a list: the Listas tab with a list chosen.
+        fn adding(&self, player: &Player) -> bool {
+            self.tab == LISTS && self.sel < player.lists.lists.len()
+        }
+
         fn add(&mut self, rect: [f32; 4], act: Act) {
             let id = self.widgets.add_button(Button::new(rect, Text::literal("")));
             self.acts.push((id, act, rect));
@@ -3060,14 +3501,16 @@ mod menu {
 
         /// A "- value +" row.
         fn pair(&mut self, x: f32, y: f32, col: f32, down: Act, up: Act) {
-            self.add([x, y, 20.0, ROW_H], down);
-            self.add([x + col - 20.0, y, 20.0, ROW_H], up);
-            self.labels.push((x + col / 2.0, y + 5.0, down));
+            let rh = self.step - 2.0;
+            self.add([x, y, 20.0, rh], down);
+            self.add([x + col - 20.0, y, 20.0, rh], up);
+            self.labels.push((x + col / 2.0, y + (rh - 8.0) / 2.0, down));
         }
 
         /// Lays the buttons out for a screen of `[w, h]` GUI pixels.
         fn layout(&mut self, [w, h]: [f32; 2]) {
             let search = self.search.and_then(|id| self.widgets.text_field(id)).map(|f| f.value().to_string());
+            let typed_name = self.name_field.and_then(|id| self.widgets.text_field(id)).map(|f| f.value().to_string());
             self.widgets = Widgets::new();
             self.acts.clear();
             self.labels.clear();
@@ -3076,7 +3519,8 @@ mod menu {
             let col = 200.0f32.min((w - 40.0) / 2.0);
             let pad = 6.0;
             let cx = w / 2.0;
-            let top = (h * 0.06).clamp(16.0, 30.0);
+            // Room above the panels for the title tab (12 high) with a margin.
+            let top = (h * 0.07).clamp(19.0, 30.0);
             let panel_h = (h - top - 18.0).min(272.0);
             let lx = cx - col - 8.0;
             let rx = cx + 8.0;
@@ -3099,82 +3543,127 @@ mod menu {
             }
             let arrows = top + panel_h - 22.0;
             let half = (col - GAP) / 2.0;
-            self.add([lx, arrows, half, 16.0], Act::Up);
-            self.add([lx + half + GAP, arrows, half, 16.0], Act::Down);
+            self.add([lx, arrows, half, ROW_H], Act::Up);
+            self.add([lx + half + GAP, arrows, half, ROW_H], Act::Down);
 
             // Right: what plays (drawn), the controls, the tabs, then the tab's settings.
             self.progress_y = top + 40.0;
             let y = top + 46.0;
-            self.add([rx, y, 40.0, ROW_H], Act::Prev);
-            self.add([rx + 40.0 + GAP, y, col - 80.0 - GAP * 2.0, ROW_H], Act::Toggle);
-            self.add([rx + col - 40.0, y, 40.0, ROW_H], Act::Next);
-            self.tabs_y = y + STEP + 4.0;
+            let close_y = top + panel_h - 22.0;
+            // The rows' pitch: 20 when there is room, closer on short screens (GUI scale 4 at
+            // 1080p) so the longest tab (Música, 7 rows) still ends above «Listo».
+            let mut step = 20.0f32;
+            while step > 14.0 && y + (step - 2.0) + 4.0 + 20.0 + 6.0 * step + (step - 2.0) > close_y - 2.0 {
+                step -= 1.0;
+            }
+            let rh = step - 2.0;
+            self.step = step;
+            self.add([rx, y, 40.0, rh], Act::Prev);
+            self.add([rx + 40.0 + GAP, y, col - 80.0 - GAP * 2.0, rh], Act::Toggle);
+            self.add([rx + col - 40.0, y, 40.0, rh], Act::Next);
+            self.tabs_y = y + rh + 4.0;
             let quarter = (col - GAP * (NTABS as f32 - 1.0)) / NTABS as f32;
             for t in 0..NTABS {
                 self.add([rx + t as f32 * (quarter + GAP), self.tabs_y, quarter, 16.0], Act::Tab(t));
             }
-            let start = self.tabs_y + 22.0;
-            let close_y = top + panel_h - 22.0;
+            let start = self.tabs_y + 20.0;
 
             // Música
             let mut y = start;
             self.pair(rx, y, col, Act::VolDown, Act::VolUp);
-            y += STEP;
+            y += step;
             self.pair(rx, y, col, Act::SyncDown, Act::SyncUp);
-            y += STEP;
+            y += step;
             self.pair(rx, y, col, Act::SongSyncDown, Act::SongSyncUp);
-            y += STEP;
+            y += step;
             for (a, b) in [(Act::Shuffle, Act::Repeat), (Act::Widget, Act::Corner), (Act::Crossfade, Act::Banner)] {
-                self.add([rx, y, half, ROW_H], a);
-                self.add([rx + half + GAP, y, half, ROW_H], b);
-                y += STEP;
+                self.add([rx, y, half, rh], a);
+                self.add([rx + half + GAP, y, half, rh], b);
+                y += step;
             }
-            self.add([rx, y, col, ROW_H], Act::MuteGame);
+            self.add([rx, y, col, rh], Act::MuteGame);
 
             // Letras
             let mut y = start;
-            self.add([rx, y, half, ROW_H], Act::Lyrics);
-            self.add([rx + half + GAP, y, half, ROW_H], Act::Mode);
-            y += STEP;
+            self.add([rx, y, half, rh], Act::Lyrics);
+            self.add([rx + half + GAP, y, half, rh], Act::Mode);
+            y += step;
             self.pair(rx, y, col, Act::SizeDown, Act::SizeUp);
-            y += STEP;
+            y += step;
             self.pair(rx, y, col, Act::AlphaDown, Act::AlphaUp);
-            y += STEP;
+            y += step;
             // World: distance, lines and where. Screen: place and context, in the same rows.
             self.pair(rx, y, col, Act::DistDown, Act::DistUp);
-            self.add([rx, y, col, ROW_H], Act::Place);
-            y += STEP;
+            self.add([rx, y, col, rh], Act::Place);
+            y += step;
             self.pair(rx, y, col, Act::LinesDown, Act::LinesUp);
-            self.add([rx, y, col, ROW_H], Act::Context);
-            y += STEP;
-            self.add([rx, y, half, ROW_H], Act::Layout);
-            self.add([rx + half + GAP, y, half, ROW_H], Act::Facing);
+            self.add([rx, y, col, rh], Act::Context);
+            y += step;
+            self.add([rx, y, half, rh], Act::Layout);
+            self.add([rx + half + GAP, y, half, rh], Act::Facing);
 
             // Estilo
             let mut y = start;
             self.pair(rx, y, col, Act::StyleDown, Act::StyleUp);
-            y += STEP;
+            y += step;
             self.pair(rx, y, col, Act::ColorDown, Act::ColorUp);
-            y += STEP;
+            y += step;
             self.pair(rx, y, col, Act::TtfDown, Act::TtfUp);
-            y += STEP;
+            y += step;
             self.pair(rx, y, col, Act::FontDown, Act::FontUp);
-            y += STEP;
-            self.add([rx, y, col, ROW_H], Act::Boxed);
-            y += STEP + 2.0;
-            self.preview[2] = [rx, y, col, (close_y - y - 4.0).max(20.0)];
+            y += step;
+            self.add([rx, y, col, rh], Act::Boxed);
+            y += step + 2.0;
+            self.preview[2] = [rx, y, col, (close_y - y - 4.0).max(0.0)];
 
             // Ritmo
             let mut y = start;
             self.pair(rx, y, col, Act::FxDown, Act::FxUp);
-            y += STEP;
+            y += step;
             self.pair(rx, y, col, Act::SourceDown, Act::SourceUp);
-            y += STEP;
+            y += step;
             self.pair(rx, y, col, Act::RhythmDown, Act::RhythmUp);
-            y += STEP;
-            self.add([rx, y, col, ROW_H], Act::Visualizer);
-            y += STEP + 2.0;
-            self.preview[3] = [rx, y, col, (close_y - y - 4.0).max(20.0)];
+            y += step;
+            self.add([rx, y, col, rh], Act::Visualizer);
+            y += step + 2.0;
+            self.preview[3] = [rx, y, col, (close_y - y - 4.0).max(0.0)];
+
+            // Listas: which list, its name, use it, then its songs.
+            for r in 0..rows {
+                self.add([lx + col - ADD_W, self.list_top + r as f32 * ROW_H, ADD_W, ROW_H - 1.0], Act::AddRow(r));
+            }
+            let mut y = start;
+            self.pair(rx, y, col, Act::ListPrev, Act::ListNext);
+            y += step;
+            // The name row and the row under it share one grid of thirds.
+            let third = (col - GAP * 2.0) / 3.0;
+            let fh = rh.min(16.0);
+            self.name_rect = [rx, y + (rh - fh) / 2.0, third, fh];
+            let field = self.widgets.add_text_field(TextField::new(self.name_rect, playlists::MAX_NAME));
+            if let Some(text) = typed_name {
+                if let Some(f) = self.widgets.text_field_mut(field) {
+                    f.set_value(&text);
+                }
+            }
+            self.name_field = Some(field);
+            self.add([rx + third + GAP, y, third, rh], Act::NewList);
+            self.add([rx + (third + GAP) * 2.0, y, third, rh], Act::RenameList);
+            y += step;
+            self.add([rx, y, third, rh], Act::UseList);
+            self.add([rx + third + GAP, y, third, rh], Act::UseAll);
+            self.add([rx + (third + GAP) * 2.0, y, third, rh], Act::DeleteList);
+            y += step + 2.0;
+            self.pl_top = y;
+            self.pl_rows = (((close_y - 2.0 - y) / step).floor() as usize).clamp(1, 12);
+            let small = 16.0;
+            let name_w = col - (small + GAP) * 3.0;
+            for r in 0..self.pl_rows {
+                let ry = y + r as f32 * step;
+                self.add([rx, ry, name_w, step - 1.0], Act::PlRow(r));
+                self.add([rx + name_w + GAP, ry, small, step - 1.0], Act::PlUp(r));
+                self.add([rx + name_w + GAP + small + GAP, ry, small, step - 1.0], Act::PlDown(r));
+                self.add([rx + name_w + (GAP + small) * 2.0 + GAP, ry, small, step - 1.0], Act::PlDel(r));
+            }
 
             self.add([rx, close_y, half, ROW_H], Act::Reset);
             self.add([rx + half + GAP, close_y, half, ROW_H], Act::Close);
@@ -3233,12 +3722,8 @@ mod menu {
                         None if song.instrumental() => " ♪".to_string(),
                         None => String::new(),
                     };
-                    let lead = if playing == Some(slot) { "▶ " } else { "" };
-                    let mut text = format!("{lead}{}", song.name);
-                    if text.chars().count() > 34 {
-                        text = text.chars().take(32).collect::<String>() + "…";
-                    }
-                    (format!("{text}{mark}"), true)
+                    let lead = if playing == Some(slot) { PLAYING.to_string() } else { String::new() };
+                    (format!("{lead}{SEP}{}{SEP}{mark}", song.name), true)
                 }
                 Act::Up => ("▲".into(), self.scroll > 0),
                 Act::Down => ("▼".into(), self.scroll + self.rows < self.shown.len()),
@@ -3247,8 +3732,8 @@ mod menu {
                 Act::Toggle => ((if playing.is_some() { "■ Detener" } else { "▶ Reproducir" }).into(), !all.is_empty()),
                 Act::Tab(t) => {
                     // Icons always; the name too when the tabs are wide enough.
-                    let wide = (self.right[2] - 12.0 - GAP * (NTABS as f32 - 1.0)) / NTABS as f32 >= 44.0;
-                    (if wide { format!("{} {}", TAB_ICONS[t], TABS[t]) } else if t == self.tab { TABS[t].to_string() } else { TAB_ICONS[t].to_string() }, t != self.tab)
+                    let wide = (self.right[2] - 12.0 - GAP * (NTABS as f32 - 1.0)) / NTABS as f32 >= 52.0;
+                    (if wide { format!("{} {}", TAB_ICONS[t], TABS[t]) } else { TAB_ICONS[t].to_string() }, true)
                 }
                 Act::VolDown | Act::SyncDown | Act::SizeDown | Act::RhythmDown | Act::AlphaDown => ("-".into(), true),
                 Act::VolUp | Act::SyncUp | Act::SizeUp | Act::RhythmUp | Act::AlphaUp => ("+".into(), true),
@@ -3260,7 +3745,7 @@ mod menu {
                 Act::Layout | Act::Facing => return None,
                 Act::FxDown | Act::SourceDown => ("◀".into(), true),
                 Act::FxUp | Act::SourceUp => ("▶".into(), true),
-                Act::Visualizer => (format!("Barras de música: {}", VIS_NAMES[c("visualizer", 2).min(2)]), true),
+                Act::Visualizer => (format!("Barras de música: {}", VIS_NAMES[c("visualizer", 0).min(2)]), true),
                 Act::StyleDown | Act::ColorDown | Act::TtfDown => ("◀".into(), true),
                 Act::StyleUp | Act::ColorUp | Act::TtfUp => ("▶".into(), true),
                 Act::FontDown => ("◀".into(), c("lyrics_ttf", 0) == 0),
@@ -3280,7 +3765,74 @@ mod menu {
                 Act::Corner => ((if c("widget_corner", 0) == 1 { "Esquina: derecha" } else { "Esquina: izquierda" }).into(), b("widget", true)),
                 Act::MuteGame => (format!("Callar la música de Minecraft: {}", yes(b("mute_game_music", true))), true),
                 Act::Boxed => (format!("Fondo detrás de la letra: {}", yes(b("lyrics_box", false))), true),
+                Act::Reset if self.tab == LISTS => return None,
                 Act::Reset => (format!("↺ Restablecer {}", TABS[self.tab].to_lowercase()), true),
+                Act::AddRow(r) => {
+                    let list = player.lists.lists.get(self.sel)?;
+                    let slot = *self.shown.get(self.scroll + r)?;
+                    let song = all.iter().find(|s| s.slot == slot)?;
+                    let inside = player.lists.position(self.sel, slot, &song.name).is_some();
+                    ((if inside { "✓" } else { "+" }).into(), inside || list.songs.len() < playlists::MAX_SONGS)
+                }
+                Act::ListPrev => ("◀".into(), player.lists.lists.len() > 1),
+                Act::ListNext => ("▶".into(), player.lists.lists.len() > 1),
+                Act::NewList => ((if self.narrow_lists() { "+" } else { "+ Nueva" }).into(), player.lists.lists.len() < playlists::MAX_LISTS),
+                Act::RenameList => {
+                    let typed = self.name_field.and_then(|id| self.widgets.text_field(id)).map(|f| playlists::clean_name(f.value())).unwrap_or_default();
+                    let ok = player.lists.lists.get(self.sel).is_some_and(|l| !typed.is_empty() && typed != l.name);
+                    ((if self.narrow_lists() { "✎" } else { "✎ Nombre" }).into(), ok)
+                }
+                Act::UseList => {
+                    let (play, used) = if self.narrow_lists() { ("▶", "✓") } else { ("▶ Escuchar", "✓ En uso") };
+                    match player.lists.lists.get(self.sel) {
+                        None => (play.into(), false),
+                        Some(_) if player.lists.active == Some(self.sel) => (used.into(), false),
+                        Some(l) => (play.into(), !l.songs.is_empty()),
+                    }
+                }
+                Act::UseAll => ((if self.narrow_lists() { "♫" } else { "♫ Todas" }).into(), player.lists.active.is_some()),
+                Act::DeleteList => {
+                    let exists = self.sel < player.lists.lists.len();
+                    let sure = self.confirm_delete == Some(self.sel) && exists;
+                    ((match (sure, self.narrow_lists()) { (true, false) => "¿Seguro?", (true, true) => "¿?", (false, false) => "✕ Borrar", (false, true) => "✕" }).into(), exists)
+                }
+                Act::PlRow(r) => {
+                    let list = player.lists.lists.get(self.sel)?;
+                    let pos = self.pl_scroll + r;
+                    let e = list.songs.get(pos)?;
+                    let found = playlists::resolve(list, &library(all)).get(pos).copied().flatten();
+                    match found.and_then(|s| all.iter().find(|x| x.slot == s)) {
+                        Some(song) => {
+                            let here = playing == Some(song.slot) && player.lists.active == Some(self.sel);
+                            let lead = if here { PLAYING.to_string() } else { String::new() };
+                            (format!("{lead}{}. {SEP}{}{SEP}", pos + 1, song.name), true)
+                        }
+                        None => (format!("{}. (falta) {SEP}{}{SEP}", pos + 1, e.name), false),
+                    }
+                }
+                Act::PlUp(r) => {
+                    let len = player.lists.lists.get(self.sel)?.songs.len();
+                    let pos = self.pl_scroll + r;
+                    if pos >= len {
+                        return None;
+                    }
+                    ("▲".into(), pos > 0)
+                }
+                Act::PlDown(r) => {
+                    let len = player.lists.lists.get(self.sel)?.songs.len();
+                    let pos = self.pl_scroll + r;
+                    if pos >= len {
+                        return None;
+                    }
+                    ("▼".into(), pos + 1 < len)
+                }
+                Act::PlDel(r) => {
+                    let len = player.lists.lists.get(self.sel)?.songs.len();
+                    if self.pl_scroll + r >= len {
+                        return None;
+                    }
+                    ("✕".into(), true)
+                }
                 Act::Close => ("Listo".into(), true),
             })
         }
@@ -3292,8 +3844,46 @@ mod menu {
             }
             let all = songs();
             self.filter(&all);
+            let nlists = player.lists.lists.len();
+            if self.sel >= nlists {
+                self.sel = nlists.saturating_sub(1);
+            }
+            self.pl_len = player.lists.lists.get(self.sel).map_or(0, |l| l.songs.len());
+            self.pl_scroll_by(0);
+            let adding = self.adding(player);
+            if let Some(f) = self.name_field.and_then(|id| self.widgets.text_field_mut(id)) {
+                if self.tab == LISTS {
+                    f.active = true;
+                    f.rect = self.name_rect;
+                } else {
+                    f.active = false;
+                    f.rect = OFF;
+                }
+            }
+            self.full_labels.clear();
+            // Rows marked as playing: a ▶ drawn at their left edge, outside the centred label.
+            let mut markers: Vec<[f32; 4]> = Vec::new();
+            let marker_w = draw.text_width("▶") + 3.0;
             for (id, act, rect) in self.acts.clone() {
                 let label = self.label(host, act, player, &all);
+                // On the Listas tab each song row leaves room for its "+".
+                let rect = if adding && matches!(act, Act::Row(_)) { [rect[0], rect[1], rect[2] - ADD_W - 1.0, rect[3]] } else { rect };
+                let label = label.map(|(text, active)| {
+                    let mark = text.starts_with(PLAYING);
+                    let text = text.trim_start_matches(PLAYING);
+                    // The label is centred: a row with a ▶ keeps it clear on both sides.
+                    let room = rect[2] - 6.0 - if mark { marker_w * 2.0 } else { 0.0 };
+                    let width = |t: &str| draw.text_width(t);
+                    let shown = fit_label(&width, text, room);
+                    let whole = plain_label(text);
+                    if shown != whole {
+                        self.full_labels.push((rect, whole));
+                    }
+                    if mark {
+                        markers.push(rect);
+                    }
+                    (shown, active)
+                });
                 if let Some(button) = self.widgets.button_mut(id) {
                     match label {
                         Some((text, active)) => {
@@ -3331,13 +3921,14 @@ mod menu {
             }
             let title = "♪ Show the Lyrics Horizon ♪";
             let tw = draw.text_width(title);
-            let ty = self.left[1] - 13.0;
+            // Its tab sits just above the panels, never above the screen's top edge.
+            let ty = (self.left[1] - 14.0).max(4.0);
             draw.fill_gradient([w / 2.0 - tw / 2.0 - 16.0, ty - 2.0, tw / 2.0 + 16.0, 12.0], th.accent & 0x00FF_FFFF, (th.accent & 0x00FF_FFFF) | 0x50000000);
             draw.fill_gradient([w / 2.0, ty - 2.0, tw / 2.0 + 16.0, 12.0], (th.accent & 0x00FF_FFFF) | 0x50000000, th.accent & 0x00FF_FFFF);
             draw.text(title, [w / 2.0 - tw / 2.0, ty], argb(mix(hsv(t / 6.0), th.title & 0xFFFFFF, 0.35), 1.0), true);
             // The keys, as little chips under the panels.
             let [_, ly0, _, lh0] = self.left;
-            let keys = [("M", "play"), ("N", "siguiente"), ("B", "anterior"), ("K", "letra"), (",", "antes"), (".", "después"), ("J", "menú")];
+            let keys = [("M", "play"), ("N", "siguiente"), ("B", "anterior"), ("K", "letra"), (",", "antes"), (".", "después"), ("Y", "lista"), ("J", "menú")];
             let total: f32 = keys.iter().map(|(k, x)| draw.text_width(k) + 6.0 + draw.text_width(x) + 4.0 + 6.0).sum();
             if total < w - 8.0 {
                 let mut kx = w / 2.0 - total / 2.0;
@@ -3346,11 +3937,23 @@ mod menu {
                 }
             }
             let with_lyrics = all.iter().filter(|s| s.lyrics.is_some()).count();
-            panel(draw, self.left, &format!("Canciones ({})", all.len()));
-            panel(draw, self.right, "Sonando ahora");
-            let count = format!("{with_lyrics} con letra ♫");
+            let left_title = format!("Canciones ({})", all.len());
+            panel(draw, self.left, &left_title);
+            match player.lists.active.and_then(|i| player.lists.lists.get(i)) {
+                Some(l) => {
+                    let width = |t: &str| draw.text_width(t);
+                    let head = fit_parts(&width, "Sonando ahora · ☰ ", &l.name, "", self.right[2] - 12.0);
+                    panel(draw, self.right, &head);
+                }
+                None => panel(draw, self.right, "Sonando ahora"),
+            }
+            // How many have lyrics, at the header's right; shorter, or left out, when tight.
             let [lx, ly, lw, _] = self.left;
-            draw.text(&count, [lx + lw - 6.0 - draw.text_width(&count), ly + 3.0], 0xFFC8B8EE, true);
+            let room = lw - 18.0 - draw.text_width(&left_title);
+            let count = [format!("{with_lyrics} con letra ♫"), format!("{with_lyrics} ♫")].into_iter().find(|c| draw.text_width(c) <= room);
+            if let Some(count) = count {
+                draw.text(&count, [lx + lw - 6.0 - draw.text_width(&count), ly + 4.0], 0xFFC8B8EE, true);
+            }
 
             // Stripes behind the list rows and the playing one highlighted.
             let playing = player.now.as_ref().map(|p| p.song.slot);
@@ -3359,28 +3962,35 @@ mod menu {
                 let y = self.list_top + r as f32 * ROW_H - 1.0;
                 let colour = if playing == Some(*slot) { (th.accent & 0x00FF_FFFF) | 0x80000000 } else if r % 2 == 0 { 0x18FFFFFF } else { 0 };
                 if colour != 0 {
-                    draw.fill([lx + 3.0, y, lw - 6.0, ROW_H + 1.0], colour);
+                    draw.fill([lx + 3.0, y, lw - 6.0, ROW_H], colour);
                 }
-
             }
             // The tab underline.
             let [rx, ry, rw, _] = self.right;
             let quarter = (rw - 12.0 - GAP * (NTABS as f32 - 1.0)) / NTABS as f32;
             draw.fill([rx + 6.0 + self.tab as f32 * (quarter + GAP), self.tabs_y + 16.0, quarter, 2.0], th.accent);
-            draw.fill_gradient([rx + 6.0 + self.tab as f32 * (quarter + GAP), self.tabs_y + 18.0, quarter, 4.0], (th.accent & 0x00FF_FFFF) | 0x60000000, th.accent & 0x00FF_FFFF);
+            draw.fill_gradient([rx + 6.0 + self.tab as f32 * (quarter + GAP), self.tabs_y + 18.0, quarter, 2.0], (th.accent & 0x00FF_FFFF) | 0x60000000, th.accent & 0x00FF_FFFF);
 
             let _ = self.widgets.draw(draw, host, mouse);
-            // How sure each identification is: green, yellow, red, blue for instrumentals.
-            for r in 0..self.rows {
-                let Some(slot) = self.shown.get(self.scroll + r) else { break };
-                let y = self.list_top + r as f32 * ROW_H - 1.0;
-                // The one playing: little dancing bars at the end of its row.
-                if playing == Some(*slot) && player.now.as_ref().is_some_and(|p| p.start.is_some() && p.pause_at.is_none()) {
-                    for b in 0..3 {
-                        let v = ((t * (6.0 + b as f32 * 2.1)).sin() * 0.5 + 0.5) * 7.0 + 2.0;
-                        draw.fill([lx + lw - 16.0 + b as f32 * 3.0, y + ROW_H - 3.0 - v, 2.0, v], th.title);
+            // The tab shown: tinted, so it reads as chosen rather than greyed out.
+            {
+                let tab_x = rx + 6.0 + self.tab as f32 * (quarter + GAP);
+                draw.fill([tab_x, self.tabs_y, quarter, 16.0], (th.accent & 0x00FF_FFFF) | 0x38000000);
+            }
+            // Buttons that can't be pressed now: dimmed further than the game's grey.
+            for (id, act, _) in &self.acts {
+                if matches!(act, Act::Tab(_)) {
+                    continue;
+                }
+                if let Some(b) = self.widgets.button(*id) {
+                    if !b.active && b.rect != OFF {
+                        draw.fill(b.rect, 0x66000000);
                     }
                 }
+            }
+            // The playing row's ▶, at the left edge where it never pushes the name off centre.
+            for r in &markers {
+                draw.text("▶", [r[0] + 4.0, r[1] + (r[3] - 8.0) / 2.0], th.title, true);
             }
 
             let centre = lx + lw / 2.0;
@@ -3395,13 +4005,46 @@ mod menu {
             if self.search.and_then(|id| self.widgets.text_field(id)).is_some_and(|f| f.value().is_empty())
                 && self.widgets.focused() != self.search
             {
-                draw.text("Buscar artista o título…", [lx + 10.0, ly + 23.0], 0xFF777777, false);
+                if let Some(f) = self.search.and_then(|id| self.widgets.text_field(id)) {
+                    let [fx, fy, fw, fh] = f.rect;
+                    let width = |t: &str| draw.text_width(t);
+                    let hint = fit_parts(&width, "", "Buscar artista o título…", "", fw - 8.0);
+                    draw.text(&hint, [fx + 4.0, fy + (fh - 8.0) / 2.0], 0xFF777777, false);
+                }
+            }
+            if self.tab == LISTS {
+                let [rx, _, rw, _] = self.right;
+                if let Some(f) = self.name_field.and_then(|id| self.widgets.text_field(id)) {
+                    if f.value().is_empty() && self.widgets.focused() != self.name_field {
+                        let [fx, fy, fw, fh] = f.rect;
+                        let width = |t: &str| draw.text_width(t);
+                        let hint = ["Nombre de la lista…", "Nombre…"].into_iter().find(|t| width(t) <= fw - 8.0).map(str::to_string).unwrap_or_else(|| fit_parts(&width, "", "Nombre…", "", fw - 8.0));
+                        draw.text(&hint, [fx + 4.0, fy + (fh - 8.0) / 2.0], 0xFF777777, false);
+                    }
+                }
+                let hint: &[&str] = match player.lists.lists.get(self.sel) {
+                    None => &["Escribe un nombre arriba", "y pulsa «+ Nueva» para", "crear tu primera lista."],
+                    Some(l) if l.songs.is_empty() => &["Lista vacía: pulsa «+» junto a", "una canción de la izquierda", "para añadirla aquí."],
+                    Some(_) => &[],
+                };
+                for (i, line) in hint.iter().enumerate() {
+                    draw.text(line, [rx + rw / 2.0 - draw.text_width(line) / 2.0, self.pl_top + 6.0 + i as f32 * 11.0], th.soft, true);
+                }
+                // More songs than rows: which ones show, in the free left half of the bottom row
+                // (beside «Listo», never over it).
+                if self.pl_len > self.pl_rows {
+                    let span = format!("{}–{} de {}", self.pl_scroll + 1, (self.pl_scroll + self.pl_rows).min(self.pl_len), self.pl_len);
+                    let half = (rw - 12.0 - GAP) / 2.0;
+                    let my = self.right[1] + self.right[3] - 22.0 + (ROW_H - 8.0) / 2.0;
+                    let more = [format!("{span} · rueda"), span.clone()].into_iter().find(|m| draw.text_width(m) <= half - 4.0).unwrap_or(span);
+                    draw.text(&more, [rx + 6.0 + half / 2.0 - draw.text_width(&more) / 2.0, my], th.soft, false);
+                }
             }
 
             // What plays, with its progress.
             let inner = rw - 12.0;
             let now_ms = host.millis();
-            let (mut now, time, progress) = match &player.now {
+            let (now, time, progress) = match &player.now {
                 Some(p) if p.start.is_none() => (p.song.name.clone(), "Cargando…".to_string(), None),
                 Some(p) => {
                     let ms = p.ms(now_ms);
@@ -3430,43 +4073,32 @@ mod menu {
             let nw = draw.text_width("♫") * ns;
             paint(draw, "♫", cx0 + cover / 2.0 - nw / 2.0, cy0 + cover / 2.0 - 4.0 * ns, ns, 0xFFFFFFFF, true);
             let tx = cx0 + cover + 5.0;
-            let inner_t = rx + rw - 40.0 - tx;
-            while draw.text_width(&now) > inner_t && now.chars().count() > 4 {
-                now.pop();
-            }
+            let inner_t = rx + rw - 6.0 - tx;
+            let width = |t: &str| draw.text_width(t);
+            let now = fit_parts(&width, "", &now, "", inner_t);
             draw.text(&now, [tx, ry + 19.0], 0xFFFFFFFF, true);
-            // A little live equalizer beside the panel's title, and the tempo.
+            // The tempo at the right of the time line, only when both fit side by side.
+            let mut time_room = inner_t;
             if let Some(p) = player.now.as_ref().filter(|p| p.start.is_some() && p.pause_at.is_none()) {
                 if let Some(r) = &p.song.energy {
-                    let ms = p.ms(now_ms);
-                    let i = (ms / 50).max(0) as usize;
-                    for b in 0..10usize {
-                        let v = r.level.get(i.saturating_sub(b)).copied().unwrap_or(0) as f32 / 9.0;
-                        let hgt = 1.0 + v * 8.0;
-                        let x = rx + rw - 8.0 - (b as f32 + 1.0) * 4.0;
-                        draw.fill([x, ry + 12.0 - hgt, 3.0, hgt], argb(hsv(b as f32 * 0.07 + t / 8.0), 0.9));
-                    }
-                    let beat = r.beat(ms);
-                    if beat.bpm > 0.0 {
-                        let bt = format!("♥ {:.0} BPM", beat.bpm);
+                    let beat = r.beat(p.ms(now_ms));
+                    let bt = format!("♥ {:.0} BPM", beat.bpm);
+                    let bw = draw.text_width(&bt);
+                    if beat.bpm > 0.0 && draw.text_width(&time) + 8.0 + bw <= inner_t {
                         let col = argb(mix(0xBBAADD, 0xFF6688, beat.tempo), 1.0);
-                        draw.text(&bt, [rx + rw - 6.0 - draw.text_width(&bt), ry + 29.0], col, true);
+                        draw.text(&bt, [rx + rw - 6.0 - bw, ry + 29.0], col, true);
+                        time_room = inner_t - bw - 8.0;
                     }
                 }
             }
+            let width = |t: &str| draw.text_width(t);
+            let time = fit_parts(&width, "", &time, "", time_room);
             draw.text(&time, [tx, ry + 29.0], th.soft, true);
             draw.fill([rx + 6.0, self.progress_y, inner, 3.0], 0x40FFFFFF);
             if let Some(f) = progress {
                 draw.fill_gradient([rx + 6.0, self.progress_y, inner * f, 3.0], th.accent, (th.title & 0x00FF_FFFF) | 0xFF00_0000);
                 draw.fill([rx + 4.0 + inner * f, self.progress_y - 2.0, 4.0, 7.0], 0x60FFFFFF);
                 draw.fill([rx + 5.0 + inner * f, self.progress_y - 1.0, 2.0, 5.0], 0xFFFFFFFF);
-            }
-            // Little equalizer bars while it plays.
-            if player.now.as_ref().is_some_and(|p| p.start.is_some() && p.pause_at.is_none()) {
-                for i in 0..5 {
-                    let v = ((t * (5.0 + i as f32 * 1.7)).sin() * 0.5 + 0.5) * 8.0 + 1.0;
-                    draw.fill([rx + rw - 32.0 + i as f32 * 4.0, ry + 37.0 - v, 3.0, v], argb(hsv(t / 5.0 + i as f32 * 0.1), 0.9) | 0xFF00_0000);
-                }
             }
 
             for (x, y, act) in self.labels.clone() {
@@ -3495,17 +4127,28 @@ mod menu {
                     Act::TtfDown => format!("Fuente: {}", TTF_NAMES[ttf_setting(host)]),
                     Act::FontDown if ttf_setting(host) > 0 => "Letras especiales: solo con Minecraft".to_string(),
                     Act::FontDown => format!("Letras especiales: {}", FONT_NAMES[(host.setting_choice("lyrics_font").unwrap_or(0) as usize).min(FONT_NAMES.len() - 1)]),
+                    Act::ListPrev => match player.lists.lists.get(self.sel) {
+                        Some(l) => {
+                            let width = |t: &str| draw.text_width(t);
+                            let head = format!("{}/{}: ", self.sel + 1, player.lists.lists.len());
+                            let tail = format!(" ({})", l.songs.len());
+                            fit_parts(&width, &head, &l.name, &tail, (self.right[2] - 12.0) - 40.0 - 8.0)
+                        }
+                        None => "Aún no tienes listas".to_string(),
+                    },
                     Act::RhythmDown => {
                         let r = host.setting_f64("rhythm").unwrap_or(60.0);
                         if r < 1.0 { "Ritmo: apagado".to_string() } else { format!("Ritmo: {}%", r.round()) }
                     }
                     _ => continue,
                 };
+                let width = |t: &str| draw.text_width(t);
+                let text = fit_parts(&width, "", &text, "", (self.right[2] - 12.0) - 40.0 - 8.0);
                 draw.text(&text, [x - draw.text_width(&text) / 2.0, y], th.title, true);
             }
 
             // The style tab shows the chosen look, sung over and over.
-            if self.tab >= 2 {
+            if (self.tab == 2 || self.tab == 3) && self.preview[self.tab][3] >= 16.0 {
                 let [px, py, pw, ph] = self.preview[self.tab];
                 draw.fill([px, py, pw, ph], 0x60000000);
                 draw.fill([px, py, pw, 1.0], 0x40FFFFFF);
@@ -3543,6 +4186,24 @@ mod menu {
                 }
                 set_bold(false);
             }
+
+            // Tooltips, drawn last so nothing covers them: each tab's name, and the whole
+            // label of a button whose text had to be shortened.
+            let over = |r: [f32; 4]| mouse[0] >= r[0] && mouse[0] < r[0] + r[2] && mouse[1] >= r[1] && mouse[1] < r[1] + r[3];
+            let mut tip: Option<String> = None;
+            for (id, act, _) in &self.acts {
+                if let Act::Tab(t) = act {
+                    if self.widgets.button(*id).is_some_and(|b| b.rect != OFF && over(b.rect)) {
+                        tip = Some(TABS[*t].to_string());
+                    }
+                }
+            }
+            if tip.is_none() {
+                tip = self.full_labels.iter().find(|(r, _)| over(*r)).map(|(_, t)| t.clone());
+            }
+            if let Some(t) = tip {
+                let _ = draw.gui_tooltip(&[Text::literal(t)], mouse);
+            }
         }
 
         pub fn pressed(&mut self, host: &dyn ClientHost, at: [f32; 2], button: i32, modifiers: u32, player: &mut Player) -> bool {
@@ -3555,20 +4216,34 @@ mod menu {
             outcome.handled()
         }
 
-        pub fn key(&mut self, host: &dyn ClientHost, key: &str, modifiers: u32) -> bool {
+        pub fn key(&mut self, host: &dyn ClientHost, key: &str, modifiers: u32, player: &mut Player) -> bool {
             let focused = self.focused_search();
+            let naming = self.name_field.is_some() && self.widgets.focused() == self.name_field;
             let outcome = self.widgets.key_pressed(host, key, modifiers);
-            if outcome.handled() {
+            if naming {
+                // Enter in the name box makes the list.
+                if let Outcome::Submitted(_) = outcome {
+                    self.act(host, Act::NewList, player);
+                }
+            } else if let Outcome::Pressed(id) = outcome {
+                if let Some(&(_, act, _)) = self.acts.iter().find(|(w, _, _)| *w == id) {
+                    self.act(host, act, player);
+                }
+                return true;
+            } else if outcome.handled() && focused {
                 self.scroll = 0;
+            }
+            if outcome.handled() {
                 return true;
             }
-            // While typing a search, letters don't reach the game's keys.
-            focused && key != "key.keyboard.escape"
+            // While typing a search or a name, letters don't reach the game's keys.
+            (focused || naming) && key != "key.keyboard.escape"
         }
 
         pub fn typed(&mut self, host: &dyn ClientHost, c: char) -> bool {
+            let focused = self.focused_search();
             let outcome = self.widgets.char_typed(host, c);
-            if outcome.handled() {
+            if outcome.handled() && focused {
                 self.scroll = 0;
             }
             outcome.handled()
@@ -3576,6 +4251,155 @@ mod menu {
 
         fn focused_search(&self) -> bool {
             self.search.is_some() && self.widgets.focused() == self.search
+        }
+
+        /// The name typed in the Listas box.
+        fn typed_name(&self) -> String {
+            self.name_field.and_then(|id| self.widgets.text_field(id)).map(|f| f.value().to_string()).unwrap_or_default()
+        }
+
+        fn clear_name(&mut self) {
+            if let Some(f) = self.name_field.and_then(|id| self.widgets.text_field_mut(id)) {
+                f.set_value("");
+            }
+        }
+
+        /// The Listas tab's buttons.
+        fn list_act(&mut self, host: &dyn ClientHost, act: Act, player: &mut Player) {
+            if act != Act::DeleteList {
+                self.confirm_delete = None;
+            }
+            let n = player.lists.lists.len();
+            let name_of = |p: &Player, i: usize| p.lists.lists.get(i).map(|l| l.name.clone()).unwrap_or_default();
+            match act {
+                Act::ListPrev | Act::ListNext if n > 0 => {
+                    let by = if act == Act::ListNext { 1 } else { n - 1 };
+                    self.sel = (self.sel + by) % n;
+                    self.pl_scroll = 0;
+                }
+                Act::ListPrev | Act::ListNext => {}
+                Act::NewList => {
+                    if !player.lists_ready(host) {
+                        return;
+                    }
+                    match player.lists.create(&self.typed_name()) {
+                        Some(i) => {
+                            self.sel = i;
+                            self.pl_scroll = 0;
+                            self.clear_name();
+                            self.widgets.set_focus(host, None);
+                            player.lists_changed(host, false);
+                            player.toast(&format!("Lista «{}» creada: pulsa «+» en las canciones para añadirlas", name_of(player, i)));
+                        }
+                        None => player.toast(&format!("Ya tienes el máximo de listas ({})", playlists::MAX_LISTS)),
+                    }
+                }
+                Act::RenameList => {
+                    if !player.lists_ready(host) {
+                        return;
+                    }
+                    if player.lists.rename(self.sel, &self.typed_name()) {
+                        self.clear_name();
+                        self.widgets.set_focus(host, None);
+                        player.lists_changed(host, false);
+                        player.toast(&format!("Ahora se llama «{}»", name_of(player, self.sel)));
+                    } else {
+                        player.toast("Ese nombre no vale o ya lo tiene otra lista");
+                    }
+                }
+                Act::UseList => {
+                    if player.lists_ready(host) {
+                        player.use_list(host, Some(self.sel));
+                    }
+                }
+                Act::UseAll => player.use_list(host, None),
+                Act::DeleteList => {
+                    if self.sel >= n {
+                        return;
+                    }
+                    if self.confirm_delete != Some(self.sel) {
+                        self.confirm_delete = Some(self.sel);
+                        player.toast(&format!("Pulsa «¿Seguro?» para borrar la lista «{}»", name_of(player, self.sel)));
+                        return;
+                    }
+                    self.confirm_delete = None;
+                    if !player.lists_ready(host) {
+                        return;
+                    }
+                    let name = name_of(player, self.sel);
+                    player.lists.delete(self.sel);
+                    self.sel = self.sel.min(player.lists.lists.len().saturating_sub(1));
+                    self.pl_scroll = 0;
+                    player.lists_changed(host, true);
+                    player.toast(&format!("Lista «{name}» borrada (tus canciones siguen en el paquete)"));
+                }
+                Act::AddRow(r) => {
+                    let Some(&slot) = self.shown.get(self.scroll + r) else { return };
+                    let all = songs();
+                    let Some(song) = all.iter().find(|s| s.slot == slot) else { return };
+                    if self.sel >= n || !player.lists_ready(host) {
+                        return;
+                    }
+                    let list = name_of(player, self.sel);
+                    if let Some(pos) = player.lists.position(self.sel, slot, &song.name) {
+                        player.lists.remove(self.sel, pos);
+                        player.toast(&format!("Quitada de «{list}»: {}", song.name));
+                    } else if player.lists.add(self.sel, slot, &song.name) {
+                        player.toast(&format!("Añadida a «{list}»: {}", song.name));
+                        // Show the song just added at the end of the list.
+                        let len = player.lists.lists[self.sel].songs.len();
+                        self.pl_scroll = len.saturating_sub(self.pl_rows);
+                    } else {
+                        player.toast(&format!("La lista ya tiene el máximo de {} canciones", playlists::MAX_SONGS));
+                        return;
+                    }
+                    player.lists_changed(host, false);
+                }
+                Act::PlRow(r) => {
+                    let pos = self.pl_scroll + r;
+                    let all = songs();
+                    let Some(list) = player.lists.lists.get(self.sel) else { return };
+                    match playlists::resolve(list, &library(&all)).get(pos).copied().flatten() {
+                        Some(slot) => {
+                            if player.lists.active != Some(self.sel) {
+                                if !player.lists_ready(host) {
+                                    return;
+                                }
+                                player.lists.active = Some(self.sel);
+                                player.warned = None;
+                                player.lists_changed(host, true);
+                            }
+                            player.play_slot(host, slot);
+                        }
+                        None => player.toast("Esa canción ya no está en el paquete Mi Música"),
+                    }
+                }
+                Act::PlUp(r) | Act::PlDown(r) => {
+                    if !player.lists_ready(host) {
+                        return;
+                    }
+                    let by = if matches!(act, Act::PlUp(_)) { -1 } else { 1 };
+                    if let Some(to) = player.lists.move_song(self.sel, self.pl_scroll + r, by) {
+                        if to < self.pl_scroll {
+                            self.pl_scroll = to;
+                        } else if to >= self.pl_scroll + self.pl_rows {
+                            self.pl_scroll = to + 1 - self.pl_rows;
+                        }
+                        // The new order plays at once, unless it is shuffled anyway.
+                        let reorder = player.lists.active == Some(self.sel) && !host.setting_bool("shuffle").unwrap_or(false);
+                        player.lists_changed(host, reorder);
+                    }
+                }
+                Act::PlDel(r) => {
+                    if !player.lists_ready(host) {
+                        return;
+                    }
+                    if player.lists.remove(self.sel, self.pl_scroll + r) {
+                        player.lists_changed(host, false);
+                    }
+                }
+                _ => {}
+            }
         }
 
         fn act(&mut self, host: &dyn ClientHost, act: Act, player: &mut Player) {
@@ -3602,7 +4426,16 @@ mod menu {
                 Act::Prev => player.previous(host),
                 Act::Toggle => player.toggle(host),
                 Act::Next => player.step(host, 1),
-                Act::Tab(t) => self.tab = t,
+                Act::Tab(t) => {
+                    self.tab = t;
+                    self.confirm_delete = None;
+                    if t != LISTS && self.name_field.is_some() && self.widgets.focused() == self.name_field {
+                        self.widgets.set_focus(host, None);
+                    }
+                }
+                Act::AddRow(_) | Act::ListPrev | Act::ListNext | Act::NewList | Act::RenameList | Act::UseList | Act::UseAll | Act::DeleteList | Act::PlRow(_) | Act::PlUp(_) | Act::PlDown(_) | Act::PlDel(_) => {
+                    self.list_act(host, act, player)
+                }
                 Act::VolDown | Act::VolUp => {
                     nudge("volume", 100.0, if act == Act::VolUp { 5.0 } else { -5.0 }, 0.0, 100.0);
                     player.apply_volume(host);
@@ -3642,7 +4475,7 @@ mod menu {
                 Act::TtfDown | Act::TtfUp => cycle("lyrics_ttf", 0, TTF_KEYS.len() as u32, if act == Act::TtfUp { 1 } else { -1 }),
                 Act::FontDown | Act::FontUp => cycle("lyrics_font", 0, FONT_NAMES.len() as u32, if act == Act::FontUp { 1 } else { -1 }),
                 Act::Banner => flip("banner", true),
-                Act::Visualizer => cycle("visualizer", 2, 3, 1),
+                Act::Visualizer => cycle("visualizer", 0, 3, 1),
                 Act::Shuffle => {
                     flip("shuffle", false);
                     let all = songs();
@@ -3651,12 +4484,13 @@ mod menu {
                 Act::Repeat => cycle("repeat", 0, 3, 1),
                 Act::Widget => flip("widget", true),
                 Act::MuteGame => flip("mute_game_music", true),
+                Act::Reset if self.tab == LISTS => {}
                 Act::Reset => {
                     let defaults: &[(&str, &str)] = match self.tab {
                         0 => &[("volume", "100"), ("lyrics_offset", "0"), ("shuffle", "false"), ("repeat", "0"), ("widget", "true"), ("widget_corner", "0"), ("crossfade", "true"), ("banner", "true"), ("mute_game_music", "true")],
                         1 => &[("lyrics", "true"), ("lyrics_mode", "0"), ("lyrics_size", "2"), ("lyrics_opacity", "100"), ("lyrics_distance", "5"), ("lyrics_lines", "3"), ("lyrics_place", "2"), ("lyrics_context", "true"), ("world_layout", "0"), ("world_facing", "0")],
                         2 => &[("lyrics_style", "1"), ("lyrics_color", "0"), ("lyrics_ttf", "0"), ("lyrics_font", "0"), ("lyrics_box", "false")],
-                        _ => &[("rhythm_fx", "14"), ("rhythm_source", "0"), ("rhythm", "60"), ("visualizer", "2")],
+                        _ => &[("rhythm_fx", "14"), ("rhythm_source", "0"), ("rhythm", "60"), ("visualizer", "0")],
                     };
                     for (k, v) in defaults {
                         host.set_setting(ID, k, v);
@@ -3696,6 +4530,7 @@ impl Hooks for Musica {
         r.register_key_mapping(key("sooner", "key.keyboard.comma"));
         r.register_key_mapping(key("later", "key.keyboard.period"));
         r.register_key_mapping(key("photo", "key.keyboard.o"));
+        r.register_key_mapping(key("playlist", "key.keyboard.y"));
     }
 
     fn add_client_reload_listeners(&self, _: &dyn ClientHost, event: &mut AddClientReloadListenersEvent<'_>) {
@@ -3704,7 +4539,6 @@ impl Hooks for Musica {
                 let _ = l.add_listener(id, conv, it);
             }
         };
-        add(&mut *event.listeners, "songs", "sounds/canciones", ".ogg", Arc::new(SongFiles));
         add(&mut *event.listeners, "names", "canciones", ".txt", Arc::new(NameFiles));
         add(&mut *event.listeners, "lyrics", "letras", ".lrc", Arc::new(LyricFiles));
         add(&mut *event.listeners, "rhythm", "ritmo", ".txt", Arc::new(RhythmFiles));
@@ -3718,6 +4552,7 @@ impl Hooks for Musica {
         let lyr = host.consume_click(ID, "lyrics");
         let sooner = host.consume_click(ID, "sooner");
         let later = host.consume_click(ID, "later");
+        let list = host.consume_click(ID, "playlist");
         if host.consume_click(ID, "photo") {
             let msg = match host.request_screenshot() {
                 Ok(()) => "Foto guardada en la carpeta screenshots",
@@ -3748,6 +4583,9 @@ impl Hooks for Musica {
         }
         if later {
             player.nudge_song(-100);
+        }
+        if list {
+            player.cycle_list(&*host);
         }
         if play {
             player.toggle(&*host);
@@ -3785,7 +4623,25 @@ impl Hooks for Musica {
     }
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        // 1.14.3: the game stops a mod whose hook takes 100 ms. On slow PCs the first seconds
+        // in a world stutter a lot, so the HUD waits 10 s; afterwards a frame that takes too
+        // long switches to light drawing and rests the HUD for a moment.
+        use std::sync::atomic::Ordering::Relaxed;
+        let t0 = host.millis() as i64;
+        let first = HUD_FIRST.load(Relaxed);
+        if first < 0 || t0 < first {
+            HUD_FIRST.store(t0, Relaxed);
+            return;
+        }
+        if t0 - first < 10_000 || t0 < HUD_REST_UNTIL.load(Relaxed) {
+            return;
+        }
         self.draw(host, &mut *event.draw);
+        let took = host.millis() as i64 - t0;
+        if took > 30 {
+            LITE.store(true, Relaxed);
+            HUD_REST_UNTIL.store(host.millis() as i64 + if took > 50 { 3_000 } else { 500 }, Relaxed);
+        }
     }
 
     // ---- the menu (J): its own screen, drawn and clicked through these hooks.
@@ -3831,7 +4687,7 @@ impl Hooks for Musica {
 
     fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
         if self.my_screen(host, event.screen) {
-            lock(&self.menu).scroll_by(-event.scroll[1].signum() as i64 * 2);
+            lock(&self.menu).scroll_at(event.screen.mouse, -event.scroll[1].signum() as i64 * 2);
             event.cancelled = true;
         }
         Flow::Continue
@@ -3839,8 +4695,9 @@ impl Hooks for Musica {
 
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
         if self.my_screen(host, event.screen) {
+            let mut player = lock(&self.player);
             let mut menu = lock(&self.menu);
-            if menu.key(host, event.key, event.modifiers) {
+            if menu.key(host, event.key, event.modifiers, &mut player) {
                 event.cancelled = true;
             }
         }
@@ -3890,7 +4747,7 @@ mod tests {
         let t = find_tempo(&e);
         assert!(!t.is_empty());
         assert!((t[0].1 - 10.0).abs() < 0.3, "period {}", t[0].1);
-        let r = Rhythm { level: e.clone(), bass: Vec::new(), tempo: t };
+        let r = Rhythm { level: e.clone(), bass: Vec::new(), tempo: TempoCell::done(t) };
         assert!((r.beat(2000).bpm - 120.0).abs() < 4.0);
     }
 
@@ -3984,5 +4841,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Wider glyphs for CJK, as the game's font draws them.
+    fn px(t: &str) -> f32 {
+        t.chars().map(|c| if (c as u32) >= 0x3000 { 9.0 } else { 6.0 }).sum()
+    }
+
+    #[test]
+    fn fit_keeps_short_labels() {
+        assert_eq!(menu::fit_parts(&px, "2. ", "Flow - Hero", "", 200.0), "2. Flow - Hero");
+        assert_eq!(menu::fit_label(&px, "Listo", 50.0), "Listo");
+    }
+
+    #[test]
+    fn fit_cuts_any_script_and_keeps_the_number() {
+        for name in ["きくお, 初音ミク − 愛して愛して愛して", "JUAN VOY A SER TU JEFFRY DAHMER", "Sergio García - Color Rosa"] {
+            for max in [40.0, 70.0, 100.0, 130.0] {
+                let t = menu::fit_parts(&px, "4. ", name, "", max);
+                assert!(px(&t) <= max, "{t} is {} wide, over {max}", px(&t));
+                assert!(t.starts_with("4. "), "{t} lost its number");
+                assert!(t.ends_with('…'), "{t} was not marked as cut");
+            }
+        }
+    }
+
+    #[test]
+    fn fit_keeps_the_marks_while_it_can() {
+        let label = format!("{}Pham Nhat Minh - Mashup Disco{}{}", menu::SEP, menu::SEP, " ♫✦");
+        let t = menu::fit_label(&px, &label, 120.0);
+        assert!(px(&t) <= 120.0);
+        assert!(t.ends_with("… ♫✦"), "{t}");
+        // Too narrow even for one letter and the marks: the marks go first.
+        let t = menu::fit_label(&px, &label, 20.0);
+        assert!(px(&t) <= 20.0, "{t}");
+        assert_eq!(menu::plain_label(&format!("{}{label}", menu::PLAYING)), "Pham Nhat Minh - Mashup Disco ♫✦");
     }
 }

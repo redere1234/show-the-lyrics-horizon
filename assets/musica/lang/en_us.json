@@ -223,6 +223,7 @@
   "musica.setting.menu_theme": "Menu theme",
   "musica.setting.menu_theme.tooltip": "The colours of the menu (J).",
   "musica.key.photo": "Take a photo with the lyrics",
+  "musica.key.playlist": "Switch playlist",
   "musica.setting.camera_sway": "Camera sway to the beat",
   "musica.setting.camera_sway.tooltip": "Tilts the camera side to side on each beat. 0 turns it off.",
   "musica.setting.dodge_f3": "Move away from F3",

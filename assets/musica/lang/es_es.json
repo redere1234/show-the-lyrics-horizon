@@ -223,6 +223,7 @@
   "musica.setting.menu_theme": "Tema del menú",
   "musica.setting.menu_theme.tooltip": "Los colores del menú (J).",
   "musica.key.photo": "Sacar foto con la letra",
+  "musica.key.playlist": "Cambiar de lista de canciones",
   "musica.setting.camera_sway": "Balanceo de cámara al ritmo",
   "musica.setting.camera_sway.tooltip": "Inclina la cámara de lado a lado con cada golpe de la música. 0 lo apaga.",
   "musica.setting.dodge_f3": "Apartarse del F3",
