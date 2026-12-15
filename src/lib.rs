@@ -11,7 +11,10 @@
 //! - `assets/musica/canciones/nombres.txt` (`<n>=Artista - Título`) names them.
 //! - `assets/musica/letras/<n>.lrc` holds a song's synced lyrics (`[mm:ss.xx]line`).
 //!
-//! Keys (`KEYS`, rebindable in Options > Controls, "Show the Lyrics Horizon"): J menu,
+//! Text: every line the player reads comes from `assets/musica/lang` and follows the game's
+//! language, English by default (see `lang`).
+//!
+//! Keys (`KEYS`, rebindable in the menu's Keys tab or Options > Controls): J menu,
 //! M play/stop, N next, B previous, K show/hide lyrics, comma/period this song's lyrics
 //! sooner/later, Y changes the playlist that plays, O photo.
 //!
@@ -25,6 +28,8 @@ use std::sync::{Arc, Mutex};
 
 use mod_api::*;
 
+#[macro_use]
+mod lang;
 pub mod playlists;
 use playlists::Playlists;
 
@@ -489,7 +494,7 @@ fn songs() -> Vec<Song> {
                 match lyrics.as_ref().map(|l| (l.artist.clone(), l.title.clone())) {
                     Some((Some(a), Some(t))) => format!("{a} - {t}"),
                     Some((None, Some(t))) => t,
-                    _ => format!("Canción {slot}"),
+                    _ => tr!("musica.ui.song_n", slot),
                 }
             });
             let duration = lib.durations.get(&slot).copied();
@@ -579,32 +584,37 @@ pub fn settings() -> Vec<SettingSpec> {
             .tooltip(tip("world_facing")),
         SettingSpec::range("camera_sway", k("camera_sway"), 0.0, 10.0, 1.0, 0.0).tooltip(tip("camera_sway")),
         SettingSpec::toggle("dodge_f3", k("dodge_f3"), true).tooltip(tip("dodge_f3")),
+        SettingSpec::toggle("sparks", k("sparks"), false).tooltip(tip("sparks")),
+        SettingSpec::choice("menu_theme", k("menu_theme"), THEME_KEYS.iter().map(|s| k(&format!("theme.{s}"))).collect::<Vec<_>>(), 0)
+            .tooltip(tip("menu_theme")),
     ]
 }
 
 /// Where the floating lines appear around you.
 const LAYOUT_KEYS: [&str; 7] = ["front", "left", "right", "ring", "above", "map", "scatter"];
-pub const LAYOUT_NAMES: [&str; 7] = ["De frente", "A la izquierda", "A la derecha", "En anillo", "Arriba", "En el mapa", "Por todas partes"];
 /// Which way they look: at you, or fixed in the world like a sign (seen from the side as you move).
 const FACING_KEYS: [&str; 3] = ["you", "fixed", "angled"];
-pub const FACING_NAMES: [&str; 3] = ["Te miran", "Fijas como cartel", "De lado"];
-/// The menu's colours.
+/// The menu's colours (setting "menu_theme").
+const THEME_KEYS: [&str; 7] = ["purple", "ocean", "sunset", "forest", "carbon", "candy", "gold"];
 
 const STYLE_KEYS: [&str; 34] = [
     "classic", "karaoke", "bounce", "wave", "neon", "cinema", "typewriter", "fire", "glitch", "rainbow", "outline", "giant",
     "heartbeat", "rain", "disco", "echo", "matrix", "explosion", "retro", "shine", "swing", "hologram", "longshadow",
     "gradient", "bubble", "ice", "gold", "ink", "quake", "spiral", "flyin", "ghost", "sticker", "pulse",
 ];
-pub const STYLE_NAMES: [&str; 34] = [
-    "Clásico", "Karaoke", "Rebote", "Ola", "Neón", "Cine", "Máquina de escribir", "Fuego", "Glitch", "Arcoíris", "Contorno",
-    "Gigante", "Latido", "Lluvia", "Disco", "Eco", "Matrix", "Explosión", "Retro", "Brillo", "Columpio", "Holograma",
-    "Sombra larga", "Degradado", "Burbujas", "Hielo", "Oro", "Tinta", "Terremoto", "Espiral", "Entrada", "Fantasma",
-    "Pegatina", "Pulso",
-];
 const COLOR_KEYS: [&str; 15] = ["white", "gold", "aqua", "pink", "green", "red", "purple", "orange", "lime", "coral", "lavender", "mint", "sky", "magenta", "rainbow"];
-pub const COLOR_NAMES: [&str; 15] = ["Blanco", "Dorado", "Celeste", "Rosa", "Verde", "Rojo", "Morado", "Naranja", "Lima", "Coral", "Lavanda", "Menta", "Cielo", "Magenta", "Arcoíris"];
 /// Plain 0xRRGGBB colours of the "lyrics_color" choice; the last choice is the rainbow.
 const COLORS: [u32; 14] = [0xFFFFFF, 0xFFD24A, 0x55FFFF, 0xFF7AD9, 0x6CFF6C, 0xFF5555, 0xC28BFF, 0xFFA040, 0xC6FF3A, 0xFF8A70, 0xD6B8FF, 0x8CFFD0, 0x8CC8FF, 0xFF40C0];
+
+/// The translated name of choice `i` of a setting whose options are `musica.setting.<family>.<key>`.
+pub fn option_name(family: &str, keys: &[&str], i: usize) -> &'static str {
+    tr!(&format!("musica.setting.{family}.{}", keys[i.min(keys.len() - 1)]))
+}
+
+/// The name of real font `i` (TTF_KEYS).
+pub fn ttf_name(i: usize) -> &'static str {
+    tr!(&format!("musica.ttf.{}", TTF_KEYS[i.min(TTF_KEYS.len() - 1)]))
+}
 
 fn hsv(h: f32) -> u32 {
     let h = h.rem_euclid(1.0) * 6.0;
@@ -696,6 +706,9 @@ struct Player {
     old: Vec<(SoundRef, u64)>,
     /// Lyric delay for one song, changed live with the , and . keys (ms, + shows sooner).
     pub song_offset: BTreeMap<u32, i64>,
+    /// 1.16.0: those delays as kept between sessions (OFFSETS_FILE), and whether it was read.
+    saved_offsets: Vec<SavedOffset>,
+    offsets_state: ListsState,
     /// Your playlists, read from their file on the first tick.
     pub lists: Playlists,
     lists_state: ListsState,
@@ -716,6 +729,52 @@ enum ListsState {
     Read,
     /// It couldn't be read (at this tick): nothing is saved over it until it is.
     Failed(u64),
+}
+
+/// 1.16.0: the , and . delays are kept in this file of the mod's data folder.
+const OFFSETS_FILE: &str = "desfases.txt";
+
+/// A song's , / . delay kept between sessions. It is kept apart from the song's .lrc and remembers
+/// the `[offset:]` the .lrc had when it was set: once that changes (the delay was saved in
+/// PREPARAR_CANCIONES, or the lyrics were replaced) the kept delay is dropped, so it never
+/// counts twice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedOffset {
+    pub name: String,
+    /// The .lrc's own `[offset:]` (ms) when the delay was set.
+    pub lrc: i64,
+    /// The delay (ms, + shows sooner).
+    pub delta: i64,
+}
+
+/// Reads OFFSETS_FILE: `delay<TAB>lrc offset<TAB>song name` lines; `#` lines and anything
+/// unreadable are skipped.
+pub fn parse_offsets(text: &str) -> Vec<SavedOffset> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| {
+            let mut it = l.splitn(3, '\t');
+            let delta = it.next()?.trim().parse::<i64>().ok()?;
+            let lrc = it.next()?.trim().parse::<i64>().ok()?;
+            let name = it.next()?.trim().to_string();
+            (!name.is_empty() && delta != 0).then_some(SavedOffset { name, lrc, delta: delta.clamp(-10_000, 10_000) })
+        })
+        .collect()
+}
+
+pub fn serialize_offsets(saved: &[SavedOffset]) -> String {
+    let mut s = String::from("# Show the Lyrics Horizon: , / . lyric delay per song (ms<TAB>.lrc offset<TAB>name).\n");
+    for o in saved {
+        s.push_str(&format!("{}\t{}\t{}\n", o.delta, o.lrc, o.name.replace(['\n', '\r', '\t'], " ")));
+    }
+    s
+}
+
+/// The kept delay of song `name` whose .lrc now has `[offset:]` `lrc`: Some(delay) while the
+/// .lrc is as it was, Some(0) (drop it) once its offset changed, None when nothing is kept.
+pub fn saved_delta(saved: &[SavedOffset], name: &str, lrc: i64) -> Option<i64> {
+    let o = saved.iter().find(|o| o.name.trim().eq_ignore_ascii_case(name.trim()))?;
+    Some(if o.lrc == lrc { o.delta } else { 0 })
 }
 
 /// How long the change of song takes (ticks): the old one fades out as the new one fades in.
@@ -745,7 +804,6 @@ struct Musica {
     menu: Mutex<menu::Menu>,
 }
 
-const NO_SONGS: &str = "No hay canciones: pon tus .ogg en el paquete Mi Música y pulsa F3+T";
 
 impl Player {
     fn random(&mut self) -> u64 {
@@ -801,15 +859,15 @@ impl Player {
             if !all.is_empty() && self.warned != Some((i, usize::MAX)) {
                 self.warned = Some((i, usize::MAX));
                 self.note = Some(if list.songs.is_empty() {
-                    format!("La lista «{name}» está vacía: suenan todas las canciones")
+                    tr!("musica.ui.list_empty_all", name)
                 } else {
-                    format!("Las canciones de «{name}» no están en el paquete: suenan todas")
+                    tr!("musica.ui.list_gone_all", name)
                 });
             }
             return every();
         }
         if missing > 0 && self.warned != Some((i, missing)) {
-            self.note = Some(format!("Lista «{name}»: {missing} canción(es) no están en el paquete y se saltan"));
+            self.note = Some(tr!("musica.ui.list_missing", name, missing));
         }
         self.warned = Some((i, missing));
         slots
@@ -831,7 +889,7 @@ impl Player {
             Err(ConfigFileError::NotFound) => self.lists_state = ListsState::Read,
             Err(_) => {
                 if self.lists_state == ListsState::Unread {
-                    self.toast("No se pudieron leer tus listas; lo intento otra vez en un momento");
+                    self.toast(tr!("musica.ui.lists_read_failed"));
                 }
                 self.lists_state = ListsState::Failed(self.tick);
             }
@@ -842,7 +900,7 @@ impl Player {
     fn lists_ready(&mut self, host: &dyn ClientHost) -> bool {
         self.ensure_lists(host);
         if self.lists_state != ListsState::Read {
-            self.toast("Tus listas aún no se pudieron leer; espera un momento");
+            self.toast(tr!("musica.ui.lists_not_ready"));
             return false;
         }
         true
@@ -855,7 +913,7 @@ impl Player {
             let text = self.lists.serialize();
             let saved = ConfigPath::new(playlists::FILE).and_then(|p| host.data_files().write(&p, text.as_bytes()));
             if saved.is_err() {
-                self.toast("No se pudieron guardar tus listas: duran hasta que cierres el juego");
+                self.toast(tr!("musica.ui.lists_save_failed"));
             }
         }
         if !reorder {
@@ -871,8 +929,8 @@ impl Player {
         self.warned = None;
         self.lists_changed(host, true);
         let text = match self.lists.active.and_then(|i| self.lists.lists.get(i)) {
-            Some(l) => format!("Lista: {}", l.name),
-            None => "Lista: todas las canciones".to_string(),
+            Some(l) => tr!("musica.ui.list_now", l.name),
+            None => tr!("musica.ui.list_all").to_string(),
         };
         match self.note.take() {
             Some(n) => self.toast(&n),
@@ -887,7 +945,7 @@ impl Player {
         }
         if self.lists.lists.is_empty() {
             let menu = bound_key(host, "menu").map(|k| format!(" ({k})")).unwrap_or_default();
-            self.toast(&format!("Aún no tienes listas: créalas en el menú{menu}, pestaña Listas"));
+            self.toast(&tr!("musica.ui.no_lists_yet", menu));
             return;
         }
         let next = match self.lists.active {
@@ -938,17 +996,69 @@ impl Player {
         host.setting_f64("lyrics_offset").unwrap_or(0.0) as i64 + self.song_offset.get(&slot).copied().unwrap_or(0)
     }
 
-    /// The , and . keys: the lyrics of this song sooner (+) or later (-).
-    fn nudge_song(&mut self, by: i64) {
-        let Some(slot) = self.now.as_ref().map(|p| p.song.slot) else {
-            self.toast("Pon una canción para ajustar su letra");
+    /// The , and . keys: the lyrics of this song sooner (+) or later (-). 1.16.0: kept for the
+    /// next sessions too (see SavedOffset).
+    fn nudge_song(&mut self, host: &dyn ClientHost, by: i64) {
+        let Some((slot, name, lrc)) = self.now.as_ref().map(|p| (p.song.slot, p.song.name.clone(), p.song.lyrics.as_ref().map_or(0, |l| l.offset))) else {
+            self.toast(tr!("musica.ui.offset_need_song"));
             return;
         };
         let v = self.song_offset.entry(slot).or_insert(0);
         *v = (*v + by).clamp(-10_000, 10_000);
         let v = *v;
-        let what = if v == 0 { "exacta".to_string() } else if v > 0 { format!("{:.2} s antes", v as f64 / 1000.0) } else { format!("{:.2} s después", -v as f64 / 1000.0) };
-        self.toast(&format!("Letra de esta canción: {what}  (guárdalo en PREPARAR: {v:+} ms)"));
+        let what = if v == 0 { tr!("musica.ui.offset_exact").to_string() } else if v > 0 { tr!("musica.ui.offset_sooner", format!("{:.2}", v as f64 / 1000.0)) } else { tr!("musica.ui.offset_later", format!("{:.2}", -v as f64 / 1000.0)) };
+        // What to write in PREPARAR's offset box: the .lrc's own offset with this delay on top.
+        self.toast(&tr!("musica.ui.offset_toast", what, format!("{:+}", lrc + v)));
+        self.keep_offset(host, &name, lrc, v);
+    }
+
+    /// Reads the kept delays the first time (and again a while after a failed read).
+    fn ensure_offsets(&mut self, host: &dyn ClientHost) {
+        match self.offsets_state {
+            ListsState::Read => return,
+            ListsState::Failed(at) if self.tick < at + 200 => return,
+            _ => {}
+        }
+        match ConfigPath::new(OFFSETS_FILE).and_then(|p| host.data_files().read(&p)) {
+            Ok(bytes) => {
+                self.saved_offsets = parse_offsets(&String::from_utf8_lossy(&bytes));
+                self.offsets_state = ListsState::Read;
+            }
+            Err(ConfigFileError::NotFound) => self.offsets_state = ListsState::Read,
+            Err(_) => self.offsets_state = ListsState::Failed(self.tick),
+        }
+    }
+
+    /// Keeps (or with 0 forgets) the delay of song `name` and writes the file.
+    fn keep_offset(&mut self, host: &dyn ClientHost, name: &str, lrc: i64, delta: i64) {
+        self.ensure_offsets(host);
+        if self.offsets_state != ListsState::Read {
+            return;
+        }
+        self.saved_offsets.retain(|o| !o.name.trim().eq_ignore_ascii_case(name.trim()));
+        if delta != 0 {
+            self.saved_offsets.push(SavedOffset { name: name.trim().to_string(), lrc, delta });
+        }
+        let text = serialize_offsets(&self.saved_offsets);
+        if ConfigPath::new(OFFSETS_FILE).and_then(|p| host.data_files().write(&p, text.as_bytes())).is_err() {
+            self.toast(tr!("musica.ui.offset_save_failed"));
+        }
+    }
+
+    /// A song starts: its kept delay comes back, unless its .lrc changed since (then it goes).
+    fn restore_offset(&mut self, host: &dyn ClientHost, song: &Song) {
+        if self.song_offset.contains_key(&song.slot) {
+            return;
+        }
+        self.ensure_offsets(host);
+        let lrc = song.lyrics.as_ref().map_or(0, |l| l.offset);
+        match saved_delta(&self.saved_offsets, &song.name, lrc) {
+            Some(0) => self.keep_offset(host, &song.name, lrc, 0),
+            Some(d) => {
+                self.song_offset.insert(song.slot, d);
+            }
+            None => {}
+        }
     }
 
     fn toast(&mut self, text: &str) {
@@ -963,7 +1073,7 @@ impl Player {
         self.fresh = false;
         let Some(&slot) = self.order.get(self.index) else {
             self.release(host, FADE_OUT_TICKS);
-            self.toast(NO_SONGS);
+            self.toast(tr!("musica.ui.no_songs"));
             return;
         };
         let Some(song) = all.iter().find(|s| s.slot == slot).cloned() else {
@@ -978,6 +1088,7 @@ impl Player {
         // At the listener, on the jukebox mixer: the game's Music slider doesn't touch it
         // (it plays with Music at 0), and the sound engine pauses it with the game when
         // Escape opens the pause menu, then carries on from the same spot.
+        self.restore_offset(host, &song);
         let mut play = SoundPlay::ui(&format!("{ID}:cancion.{}", song.slot));
         play.source = SoundSource::Records;
         let smooth = host.setting_bool("crossfade").unwrap_or(true) && !self.old.is_empty();
@@ -988,7 +1099,7 @@ impl Player {
         let instrumental = song.instrumental();
         self.now = Some(Playing { song, sound, fade_in: smooth, ..Default::default() });
         if no_lyrics && !instrumental && host.setting_bool("lyrics").unwrap_or(true) {
-            self.toast("Esta canción no tiene letra: búscala en PREPARAR_CANCIONES.bat");
+            self.toast(tr!("musica.ui.no_lyrics_toast"));
         }
         if let Some(n) = self.note.take() {
             self.toast(&n);
@@ -1009,7 +1120,7 @@ impl Player {
         }
         if self.order.is_empty() {
             self.stop(host);
-            self.toast(NO_SONGS);
+            self.toast(tr!("musica.ui.no_songs"));
             return;
         }
         // Coming from a song outside the order: "next" is its first song.
@@ -1039,7 +1150,7 @@ impl Player {
             2 if last => {
                 // M starts the list again from its first song.
                 self.index = 0;
-                self.toast("Fin de la lista");
+                self.toast(tr!("musica.ui.end_of_list"));
             }
             _ => self.step(host, 1),
         }
@@ -1073,7 +1184,7 @@ impl Player {
     fn toggle(&mut self, host: &dyn ClientHost) {
         if self.now.is_some() {
             self.release(host, FADE_OUT_TICKS);
-            self.toast("Música detenida");
+            self.toast(tr!("musica.ui.music_stopped"));
         } else {
             let all = songs();
             let shuffle = host.setting_bool("shuffle").unwrap_or(false);
@@ -1167,7 +1278,7 @@ impl Player {
                 if p.ticks > 100 {
                     let slot = p.song.slot;
                     self.now = None;
-                    self.toast(&format!("No se pudo reproducir la canción {slot}"));
+                    self.toast(&tr!("musica.ui.cant_play", slot));
                 }
             }
             Some(SoundState::Playing) | Some(SoundState::Waiting) => {
@@ -1388,14 +1499,7 @@ pub fn find_tempo(e: &[u8]) -> Vec<(usize, f32, f32)> {
 }
 
 /// Fonts: the line's letters swapped for other Unicode letters (the game draws them).
-pub const FONT_NAMES: [&str; 40] = [
-    "Normal", "Gruesa", "MAYÚSCULAS", "Versalitas", "Ancha", "Círculos", "Cuadros", "Negrita", "Cursiva",
-    "Caligrafía", "Gótica", "Doble", "Máquina", "Al revés", "Espaciada", "Burbujas negras", "Cuadros negros",
-    "Sans negrita", "Cursiva negrita", "Diminuta", "Tachada", "Subrayada", "Corazones", "Estrellas", "minúsculas",
-    "Sans", "Cursiva clásica", "Cursiva clásica negrita", "Gótica fina", "Paréntesis", "Ondulada", "Barrada",
-    "Doble subrayado", "Sobrelineada", "Griega", "Rusa", "Corchetes", "Notas", "Espejo", "AlTeRnAdA",
-];
-const FONT_KEYS: [&str; 40] = [
+pub const FONT_KEYS: [&str; 40] = [
     "normal", "bold", "upper", "smallcaps", "wide", "circles", "squares", "serif", "italic", "script",
     "gothic", "double", "mono", "upside", "spaced", "black_circles", "black_squares", "sans_bold",
     "bold_italic", "tiny", "strike", "underline", "hearts", "stars", "lower", "sans", "serif_italic",
@@ -1606,10 +1710,6 @@ pub const TTF_KEYS: [&str; 17] = [
     "minecraft", "poppins", "bebas", "bangers", "press_start", "silkscreen", "orbitron", "audiowide", "lobster",
     "pacifico", "righteous", "marker", "luckiest", "creepster", "cinzel", "special_elite", "comfortaa",
 ];
-pub const TTF_NAMES: [&str; 17] = [
-    "Minecraft", "Poppins", "Bebas Neue", "Bangers", "Press Start", "Silkscreen", "Orbitron", "Audiowide", "Lobster",
-    "Pacifico", "Righteous", "Permanent Marker", "Luckiest Guy", "Creepster", "Cinzel", "Special Elite", "Comfortaa",
-];
 /// The real font the lyrics draw with now (TTF_KEYS); 0 outside the lyrics.
 static TTF: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub fn set_ttf(i: usize) {
@@ -1691,7 +1791,7 @@ pub struct Look {
     pub style: usize,
     /// 0..1: how hard words pulse.
     pub rhythm: f32,
-    /// What the pulse does (FX_NAMES).
+    /// What the pulse does (FX_KEYS).
     pub fx: usize,
     /// What drives the pulse: auto, the words, the music.
     pub source: usize,
@@ -1716,14 +1816,8 @@ const FX_KEYS: [&str; 24] = [
     "jump", "zoom", "glow", "shake", "color", "sway", "wave", "flash", "elastic", "heartbeat", "alternate", "stairs", "strobe",
     "float", "all", "soft_bounce", "pendulum", "breathe", "drop", "mirror", "beat_rainbow", "ripple", "kick_side", "double_beat",
 ];
-pub const FX_NAMES: [&str; 24] = [
-    "Salto", "Zoom", "Brillo", "Temblor", "Color", "Balanceo", "Ola", "Destello", "Elástico", "Latido", "Alterno", "Escalera",
-    "Parpadeo", "Flotar", "Todo", "Rebote suave", "Péndulo", "Respirar", "Caída", "Espejo", "Arcoíris al ritmo",
-    "Onda expansiva", "Golpe lateral", "Latido doble",
-];
 const FX_ALL: usize = 14;
 const SOURCE_KEYS: [&str; 4] = ["auto", "words", "music", "tempo"];
-pub const SOURCE_NAMES: [&str; 4] = ["Automático", "Palabras", "Golpes", "Tempo"];
 
 impl Look {
     pub fn from(host: &dyn ClientHost) -> Self {
@@ -1995,6 +2089,35 @@ pub fn sung_span(lyrics: &Lyrics, i: usize) -> i64 {
     let chars = line.text.chars().count().max(1) as i64;
     let gap = next_at.map(|n| n - line.at).unwrap_or(chars * 90 + 1500).max(300);
     (gap * 92 / 100).min((chars * 85).max(800)).max(250)
+}
+
+/// Sparks thrown from `(cx, cy)` on every beat of the tempo, fading before the next (setting
+/// "sparks", off by default). They need no memory: each beat's sparks come from its number.
+/// Only for a song with a rhythm file that found a tempo, as the beat drives them.
+pub fn sparks(draw: &mut dyn DrawContext, look: &Look, cx: f32, cy: f32, spread: f32, scale: f32) {
+    if !look.music || look.bpm <= 0.0 || look.rhythm < 0.01 || lite() {
+        return;
+    }
+    let age = look.phase.clamp(0.0, 1.0);
+    let strength = (0.4 + look.level).min(1.0) * look.rhythm.max(0.3) * lyric_alpha();
+    let n = 10 + (look.level.clamp(0.0, 1.0) * 10.0) as usize;
+    for i in 0..n {
+        let (a, b) = noise(i * 7 + 3, look.count);
+        let (c, d) = noise(i * 13 + 5, look.count + 0.5);
+        let x0 = cx + a * spread * 0.5;
+        let vx = c * 40.0 * scale;
+        let vy = -(20.0 + (d + 1.0) * 30.0) * scale;
+        let t = age * 1.2;
+        let x = x0 + vx * t;
+        let y = cy + b * 6.0 * scale + vy * t + 45.0 * scale * t * t;
+        let alpha = (1.0 - age).powi(2) * strength;
+        if alpha < 0.03 {
+            continue;
+        }
+        let sz = (1.0 + (1.0 - age) * 1.5) * scale.max(1.0) * 0.6;
+        let rgb = mix(hsv(look.t * 0.2 + i as f32 * 0.09), 0xFFFFFF, 0.35);
+        draw.fill([x - sz / 2.0, y - sz / 2.0, sz, sz], argb(rgb, alpha));
+    }
 }
 
 /// Draws one lyric line centred at `(cx, cy)`, `scale` big, wrapped at `max` GUI pixels.
@@ -2567,7 +2690,7 @@ impl Musica {
         if host.setting_bool("widget").unwrap_or(true) {
             let title = format!("{} {name}", if paused { "⏸" } else { "♪" });
             let time = if waiting {
-                "Cargando…".to_string()
+                tr!("musica.ui.loading").to_string()
             } else {
                 let t = match duration {
                     Some(d) => format!("{} / {}", clock(raw), clock(d)),
@@ -2632,7 +2755,7 @@ impl Musica {
             let a = (raw as f32 / 400.0).min(1.0).min(((4200 - raw) as f32 / 700.0).clamp(0.0, 1.0));
             set_bold(font == 1);
             let look = make_look(host);
-            scaled_text(draw, "♪ Ahora suena ♪", w / 2.0, h * 0.16, 1.0, argb(0xCCBBEE, a), true);
+            scaled_text(draw, tr!("musica.ui.now_playing_banner"), w / 2.0, h * 0.16, 1.0, argb(0xCCBBEE, a), true);
             prepare_ttf(host, ttf_pick, &name);
             set_ttf(ttf_pick);
             render_line(draw, &styled(&name, font), w / 2.0, h * 0.16 + 20.0, 2.0, a, &look, 0.0, Some(raw), 1600, w * 0.9, &[]);
@@ -2648,7 +2771,7 @@ impl Musica {
         let lyrics = match p.song.lyrics.clone() {
             Some(l) => l,
             None if host.setting_bool("title_no_lyrics").unwrap_or(true) => {
-                let text = if p.song.instrumental() { format!("♪ {name} · instrumental ♪") } else { format!("♪ {name} ♪") };
+                let text = if p.song.instrumental() { format!("♪ {name} · {} ♪", tr!("musica.ui.instrumental")) } else { format!("♪ {name} ♪") };
                 Lyrics { lines: vec![Line { at: 0, text, words: Vec::new() }], ..Default::default() }
             }
             None => return,
@@ -2720,6 +2843,10 @@ impl Musica {
             // A second voice: another hue so you can tell who sings.
             render_line(draw, &l.text, w / 2.0, y + hh / 2.0 + rise, scale, 1.0, &look, n as f32 * 0.33, Some(ms - l.at), sung_span(&lyrics, k), w * 0.9, &timing);
             y += hh + gap;
+        }
+        if host.setting_bool("sparks").unwrap_or(false) {
+            let spread = (tw(draw, &line.text) * scale).min(w * 0.9);
+            sparks(draw, &look, w / 2.0, centre, spread, scale.min(2.0));
         }
         if context {
             if let Some(next) = lyrics.lines.get(g1 + 1).filter(|l| !l.text.trim().is_empty()) {
@@ -2933,6 +3060,9 @@ impl Musica {
                 };
                 let sx = if sx + bw / 2.0 > 0.0 && sx - bw / 2.0 < w { sx.clamp(edge + bw / 2.0, w - edge - bw / 2.0) } else { sx };
                 render_line(draw, &line.text, sx, sy, s, alpha, look, f.hue, elapsed, sung_span(lyrics, f.line), max, &timing);
+                if f.replaced.is_none() && f.old_since.is_none() && host.setting_bool("sparks").unwrap_or(false) {
+                    sparks(draw, look, sx, sy, bw, s.min(2.0));
+                }
             }
         }
     }
@@ -3002,6 +3132,11 @@ mod menu {
         RhythmDown,
         RhythmUp,
         Visualizer,
+        Sparks,
+        Theme,
+        // Teclas
+        /// The key in place `n` of KEY_ORDER: click it, then press the new key.
+        Bind(usize),
         // Listas
         /// The "+" (or "✓") at the end of row `n` of the song list: in or out of the list.
         AddRow(usize),
@@ -3028,8 +3163,9 @@ mod menu {
             match self {
                 VolDown | VolUp | SyncDown | SyncUp | SongSyncDown | SongSyncUp | Shuffle | Repeat | Widget | Corner | Crossfade | Banner | MuteGame => Some(0),
                 Lyrics | Mode | SizeDown | SizeUp | AlphaDown | AlphaUp | DistDown | DistUp | LinesDown | LinesUp | Place | Context | Layout | Facing => Some(1),
-                StyleDown | StyleUp | ColorDown | ColorUp | FontDown | FontUp | TtfDown | TtfUp | Boxed => Some(2),
-                FxDown | FxUp | SourceDown | SourceUp | RhythmDown | RhythmUp | Visualizer => Some(3),
+                StyleDown | StyleUp | ColorDown | ColorUp | FontDown | FontUp | TtfDown | TtfUp | Boxed | Theme => Some(2),
+                FxDown | FxUp | SourceDown | SourceUp | RhythmDown | RhythmUp | Visualizer | Sparks => Some(3),
+                Bind(_) => Some(KEYS_TAB),
                 AddRow(_) | ListPrev | ListNext | NewList | RenameList | UseList | UseAll | DeleteList | PlRow(_) | PlUp(_) | PlDown(_) | PlDel(_) => Some(LISTS),
                 _ => None,
             }
@@ -3039,11 +3175,15 @@ mod menu {
     const ROW_H: f32 = 18.0;
     const GAP: f32 = 2.0;
     const OFF: [f32; 4] = [-5000.0, -5000.0, 1.0, 1.0];
-    const TABS: [&str; 5] = ["Música", "Letras", "Estilo", "Ritmo", "Listas"];
-    const NTABS: usize = 5;
-    const TAB_ICONS: [&str; 5] = ["♫", "✎", "✦", "♥", "☰"];
+    const TABS: [&str; 6] = ["musica.ui.tab.music", "musica.ui.tab.lyrics", "musica.ui.tab.style", "musica.ui.tab.rhythm", "musica.ui.tab.lists", "musica.ui.tab.keys"];
+    const NTABS: usize = 6;
+    const TAB_ICONS: [&str; 6] = ["♫", "✎", "✦", "♥", "☰", "⌨"];
     /// The playlists tab.
     const LISTS: usize = 4;
+    /// The keys tab: the mod's keys, rebound with a click and a key press.
+    const KEYS_TAB: usize = 5;
+    /// The order the keys show in on the keys tab (two columns, read down).
+    const KEY_ORDER: [&str; 9] = ["play", "next", "previous", "lyrics", "menu", "sooner", "later", "playlist", "photo"];
     /// The little "+" button at the end of each song row on the playlists tab.
     const ADD_W: f32 = 16.0;
 
@@ -3061,12 +3201,21 @@ mod menu {
         soft: u32,
         back: u32,
     }
-    /// The menu's colours (purple).
-    const THEME: Theme = Theme { border: 0xFF5A3A86, top: 0xE81A1029, bottom: 0xE80C0814, head_top: 0xFF5B3490, head_bottom: 0xFF2E1A4A, accent: 0xFFB36BFF, title: 0xFFFFE9A8, soft: 0xFFBBAADD, back: 0x140A28 };
+    /// The menu's colours (THEME_KEYS, setting "menu_theme"); the first, purple, is the default.
+    const THEMES: [Theme; 7] = [
+        Theme { border: 0xFF5A3A86, top: 0xE81A1029, bottom: 0xE80C0814, head_top: 0xFF5B3490, head_bottom: 0xFF2E1A4A, accent: 0xFFB36BFF, title: 0xFFFFE9A8, soft: 0xFFBBAADD, back: 0x140A28 },
+        Theme { border: 0xFF2A5F8F, top: 0xE80B1C2E, bottom: 0xE8050C16, head_top: 0xFF1F6FA8, head_bottom: 0xFF0F3556, accent: 0xFF4FD2FF, title: 0xFFD8F6FF, soft: 0xFF9CC4DD, back: 0x061A2C },
+        Theme { border: 0xFF8F4A2A, top: 0xE82A1410, bottom: 0xE8140808, head_top: 0xFFC2562F, head_bottom: 0xFF6A2A1A, accent: 0xFFFFA04A, title: 0xFFFFF0C8, soft: 0xFFE8B9A0, back: 0x2A1008 },
+        Theme { border: 0xFF3D7A3A, top: 0xE8102214, bottom: 0xE8060E08, head_top: 0xFF3E8E3A, head_bottom: 0xFF1D4A1C, accent: 0xFF7CFF6B, title: 0xFFE8FFD8, soft: 0xFFA9D6A0, back: 0x0A1E0C },
+        Theme { border: 0xFF555555, top: 0xF01A1A1A, bottom: 0xF00A0A0A, head_top: 0xFF3A3A3A, head_bottom: 0xFF222222, accent: 0xFFE6E6E6, title: 0xFFFFFFFF, soft: 0xFFB0B0B0, back: 0x101010 },
+        Theme { border: 0xFFB0508A, top: 0xE82A1024, bottom: 0xE8140812, head_top: 0xFFE0609E, head_bottom: 0xFF7A2E62, accent: 0xFFFF8AD8, title: 0xFFFFE6F6, soft: 0xFFF0B6DA, back: 0x2A0C22 },
+        Theme { border: 0xFF8F7A2A, top: 0xE8231C0A, bottom: 0xE8100C04, head_top: 0xFFB8922E, head_bottom: 0xFF5E4914, accent: 0xFFFFD24A, title: 0xFFFFF6D0, soft: 0xFFE0CE96, back: 0x221A06 },
+    ];
+    /// The theme chosen, set from the setting each time the menu draws.
+    static THEME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     fn theme() -> Theme {
-        THEME
+        THEMES[THEME.load(std::sync::atomic::Ordering::Relaxed).min(THEMES.len() - 1)]
     }
-    const VIS_NAMES: [&str; 3] = ["No", "Arriba", "Abajo"];
 
     #[derive(Default)]
     pub struct Menu {
@@ -3111,6 +3260,15 @@ mod menu {
         keys: Option<Vec<(String, &'static str)>>,
         /// Which slot each song of the list being edited is now (worked out once a frame).
         resolved: Vec<Option<u32>>,
+        /// Teclas: the key waiting for its new key press (KEY_ORDER place).
+        binding: Option<usize>,
+        /// Key changes for the tick to make (it needs the mutable host): the key's id, the new
+        /// key's name and its modifiers; an empty id puts every key back to its default.
+        pub rebind: Vec<(&'static str, String, u32)>,
+        /// The bindings as the game has them (read once, again after a change).
+        bound: Option<Vec<RegisteredKeyBind>>,
+        /// Where the hint under the keys sits.
+        keys_hint_y: f32,
     }
 
     /// Each song's slot and name, for finding a list's songs.
@@ -3187,11 +3345,10 @@ mod menu {
     }
 
     fn yes(on: bool) -> &'static str {
-        if on { "Sí" } else { "No" }
+        if on { tr!("musica.ui.yes") } else { tr!("musica.ui.no") }
     }
 
-    const PLACE_NAMES: [&str; 3] = ["Arriba", "En medio", "Abajo"];
-    const REPEAT_NAMES: [&str; 3] = ["Repetir: lista", "Repetir: una", "Repetir: no"];
+    const REPEAT_NAMES: [&str; 3] = ["musica.ui.repeat.all", "musica.ui.repeat.one", "musica.ui.repeat.off"];
 
     /// A panel: soft shadow, rounded corners, a header with its title and a glowing accent line.
     fn panel(draw: &mut dyn DrawContext, rect: [f32; 4], title: &str) {
@@ -3277,6 +3434,26 @@ mod menu {
             self.scroll = 0;
             self.close = false;
             self.keys = None;
+            self.bound = None;
+            self.binding = None;
+        }
+
+        /// The key chips and key labels are read again (after a key change or a new language).
+        pub fn keys_changed(&mut self) {
+            self.keys = None;
+            self.bound = None;
+        }
+
+        /// How the mod's key `id` reads now (None: unbound).
+        fn bound_label(&self, host: &dyn ClientHost, id: &str) -> Option<String> {
+            let k = match &self.bound {
+                Some(all) => all.iter().find(|k| k.owner == ID && k.id == id).cloned(),
+                None => host.all_keybinds().into_iter().find(|k| k.owner == ID && k.id == id),
+            };
+            match k {
+                Some(k) => key_label(&k.key, k.modifiers),
+                None => key_label(KEYS.iter().find(|(k, _)| *k == id).map(|(_, d)| *d).unwrap_or(""), 0),
+            }
         }
 
         pub fn scroll_by(&mut self, by: i64) {
@@ -3427,6 +3604,8 @@ mod menu {
             self.pair(rx, y, col, Act::FontDown, Act::FontUp);
             y += step;
             self.add([rx, y, col, rh], Act::Boxed);
+            y += step;
+            self.add([rx, y, col, rh], Act::Theme);
             y += step + 2.0;
             self.preview[2] = [rx, y, col, (close_y - y - 4.0).max(0.0)];
 
@@ -3439,6 +3618,8 @@ mod menu {
             self.pair(rx, y, col, Act::RhythmDown, Act::RhythmUp);
             y += step;
             self.add([rx, y, col, rh], Act::Visualizer);
+            y += step;
+            self.add([rx, y, col, rh], Act::Sparks);
             y += step + 2.0;
             self.preview[3] = [rx, y, col, (close_y - y - 4.0).max(0.0)];
 
@@ -3478,6 +3659,14 @@ mod menu {
                 self.add([rx + name_w + GAP + small + GAP, ry, small, step - 1.0], Act::PlDown(r));
                 self.add([rx + name_w + (GAP + small) * 2.0 + GAP, ry, small, step - 1.0], Act::PlDel(r));
             }
+
+            // Teclas: the mod's keys in two columns, read down; a hint under them.
+            let per_col = KEY_ORDER.len().div_ceil(2);
+            for i in 0..KEY_ORDER.len() {
+                let (column, row) = (i / per_col, i % per_col);
+                self.add([rx + column as f32 * (half + GAP), start + row as f32 * step, half, rh], Act::Bind(i));
+            }
+            self.keys_hint_y = start + per_col as f32 * step + 4.0;
 
             self.add([rx, close_y, half, ROW_H], Act::Reset);
             self.add([rx + half + GAP, close_y, half, ROW_H], Act::Close);
@@ -3545,44 +3734,56 @@ mod menu {
                 Act::Down => ("▼".into(), self.scroll + self.rows < self.shown.len()),
                 Act::Prev => ("⏮".into(), !all.is_empty()),
                 Act::Next => ("⏭".into(), !all.is_empty()),
-                Act::Toggle => ((if playing.is_some() { "■ Detener" } else { "▶ Reproducir" }).into(), !all.is_empty()),
+                Act::Toggle => ((if playing.is_some() { tr!("musica.ui.stop") } else { tr!("musica.ui.play") }).into(), !all.is_empty()),
                 Act::Tab(t) => {
                     // Icons always; the name too when the tabs are wide enough.
                     let wide = (self.right[2] - 12.0 - GAP * (NTABS as f32 - 1.0)) / NTABS as f32 >= 52.0;
-                    (if wide { format!("{} {}", TAB_ICONS[t], TABS[t]) } else { TAB_ICONS[t].to_string() }, true)
+                    (if wide { format!("{} {}", TAB_ICONS[t], tr!(TABS[t])) } else { TAB_ICONS[t].to_string() }, true)
                 }
                 Act::VolDown | Act::SyncDown | Act::SizeDown | Act::RhythmDown | Act::AlphaDown => ("-".into(), true),
                 Act::VolUp | Act::SyncUp | Act::SizeUp | Act::RhythmUp | Act::AlphaUp => ("+".into(), true),
                 Act::SongSyncDown => ("-".into(), playing.is_some()),
                 Act::SongSyncUp => ("+".into(), playing.is_some()),
-                Act::Crossfade => (format!("Transición: {}", yes(b("crossfade", true))), true),
-                Act::Layout if world => (format!("Dónde: {}", LAYOUT_NAMES[c("world_layout", 0).min(LAYOUT_NAMES.len() - 1)]), true),
-                Act::Facing if world => (format!("Mirando: {}", FACING_NAMES[c("world_facing", 0).min(FACING_NAMES.len() - 1)]), true),
+                Act::Crossfade => (tr!("musica.ui.crossfade", yes(b("crossfade", true))), true),
+                Act::Layout if world => (tr!("musica.ui.layout", option_name("layout", &LAYOUT_KEYS, c("world_layout", 0))), true),
+                Act::Facing if world => (tr!("musica.ui.facing", option_name("facing", &FACING_KEYS, c("world_facing", 0))), true),
                 Act::Layout | Act::Facing => return None,
                 Act::FxDown | Act::SourceDown => ("◀".into(), true),
                 Act::FxUp | Act::SourceUp => ("▶".into(), true),
-                Act::Visualizer => (format!("Barras de música: {}", VIS_NAMES[c("visualizer", 0).min(2)]), true),
+                Act::Visualizer => (tr!("musica.ui.visualizer", option_name("vis", &["off", "top", "bottom"], c("visualizer", 0))), true),
+                Act::Sparks => (tr!("musica.ui.sparks", yes(b("sparks", false))), true),
+                Act::Theme => (tr!("musica.ui.theme", option_name("theme", &THEME_KEYS, c("menu_theme", 0))), true),
                 Act::StyleDown | Act::ColorDown | Act::TtfDown => ("◀".into(), true),
                 Act::StyleUp | Act::ColorUp | Act::TtfUp => ("▶".into(), true),
                 Act::FontDown => ("◀".into(), c("lyrics_ttf", 0) == 0),
                 Act::FontUp => ("▶".into(), c("lyrics_ttf", 0) == 0),
-                Act::Banner => (format!("Título al empezar: {}", yes(b("banner", true))), true),
+                Act::Banner => (tr!("musica.ui.banner", yes(b("banner", true))), true),
                 Act::DistDown | Act::LinesDown if world => ("-".into(), true),
                 Act::DistUp | Act::LinesUp if world => ("+".into(), true),
                 Act::DistDown | Act::LinesDown | Act::DistUp | Act::LinesUp => return None,
-                Act::Place if !world => (format!("Posición: {}", PLACE_NAMES[c("lyrics_place", 2).min(2)]), true),
-                Act::Context if !world => (format!("Ver línea anterior y siguiente: {}", yes(b("lyrics_context", true))), true),
+                Act::Place if !world => (tr!("musica.ui.place", option_name("place", &["top", "middle", "bottom"], c("lyrics_place", 2))), true),
+                Act::Context if !world => (tr!("musica.ui.context", yes(b("lyrics_context", true))), true),
                 Act::Place | Act::Context => return None,
-                Act::Mode => ((if world { "En el mundo" } else { "En pantalla" }).into(), true),
-                Act::Lyrics => (format!("Letras: {}", yes(b("lyrics", true))), true),
-                Act::Shuffle => (format!("Aleatorio: {}", yes(b("shuffle", false))), true),
-                Act::Repeat => (REPEAT_NAMES[c("repeat", 0).min(2)].to_string(), true),
-                Act::Widget => (format!("Recuadro: {}", yes(b("widget", true))), true),
-                Act::Corner => ((if c("widget_corner", 0) == 1 { "Esquina: derecha" } else { "Esquina: izquierda" }).into(), b("widget", true)),
-                Act::MuteGame => (format!("Callar la música de Minecraft: {}", yes(b("mute_game_music", true))), true),
-                Act::Boxed => (format!("Fondo detrás de la letra: {}", yes(b("lyrics_box", false))), true),
+                Act::Mode => ((if world { tr!("musica.ui.mode.world") } else { tr!("musica.ui.mode.screen") }).into(), true),
+                Act::Lyrics => (tr!("musica.ui.lyrics", yes(b("lyrics", true))), true),
+                Act::Shuffle => (tr!("musica.ui.shuffle", yes(b("shuffle", false))), true),
+                Act::Repeat => (tr!(REPEAT_NAMES[c("repeat", 0).min(2)]).to_string(), true),
+                Act::Widget => (tr!("musica.ui.widget", yes(b("widget", true))), true),
+                Act::Corner => ((if c("widget_corner", 0) == 1 { tr!("musica.ui.corner.right") } else { tr!("musica.ui.corner.left") }).into(), b("widget", true)),
+                Act::MuteGame => (tr!("musica.ui.mute_game", yes(b("mute_game_music", true))), true),
+                Act::Boxed => (tr!("musica.ui.boxed", yes(b("lyrics_box", false))), true),
                 Act::Reset if self.tab == LISTS => return None,
-                Act::Reset => (format!("↺ Restablecer {}", TABS[self.tab].to_lowercase()), true),
+                Act::Reset => (tr!("musica.ui.reset", tr!(TABS[self.tab]).to_lowercase()), true),
+                Act::Bind(i) => {
+                    let id = KEY_ORDER[i];
+                    let name = tr!(&format!("musica.ui.chip.{id}"));
+                    if self.binding == Some(i) {
+                        (format!("{name}: {}", tr!("musica.ui.keys.press")), true)
+                    } else {
+                        let key = self.bound_label(host, id).unwrap_or_else(|| tr!("musica.ui.keys.none").to_string());
+                        (format!("{name}: {SEP}{key}{SEP}"), true)
+                    }
+                }
                 Act::AddRow(r) => {
                     let list = player.lists.lists.get(self.sel)?;
                     let slot = *self.shown.get(self.scroll + r)?;
@@ -3592,25 +3793,25 @@ mod menu {
                 }
                 Act::ListPrev => ("◀".into(), player.lists.lists.len() > 1),
                 Act::ListNext => ("▶".into(), player.lists.lists.len() > 1),
-                Act::NewList => ((if self.narrow_lists() { "+" } else { "+ Nueva" }).into(), player.lists.lists.len() < playlists::MAX_LISTS),
+                Act::NewList => ((if self.narrow_lists() { "+" } else { tr!("musica.ui.list.new") }).into(), player.lists.lists.len() < playlists::MAX_LISTS),
                 Act::RenameList => {
                     let typed = self.name_field.and_then(|id| self.widgets.text_field(id)).map(|f| playlists::clean_name(f.value())).unwrap_or_default();
                     let ok = player.lists.lists.get(self.sel).is_some_and(|l| !typed.is_empty() && typed != l.name);
-                    ((if self.narrow_lists() { "✎" } else { "✎ Nombre" }).into(), ok)
+                    ((if self.narrow_lists() { "✎" } else { tr!("musica.ui.list.rename") }).into(), ok)
                 }
                 Act::UseList => {
-                    let (play, used) = if self.narrow_lists() { ("▶", "✓") } else { ("▶ Escuchar", "✓ En uso") };
+                    let (play, used) = if self.narrow_lists() { ("▶", "✓") } else { (tr!("musica.ui.list.use"), tr!("musica.ui.list.in_use")) };
                     match player.lists.lists.get(self.sel) {
                         None => (play.into(), false),
                         Some(_) if player.lists.active == Some(self.sel) => (used.into(), false),
                         Some(l) => (play.into(), !l.songs.is_empty()),
                     }
                 }
-                Act::UseAll => ((if self.narrow_lists() { "♫" } else { "♫ Todas" }).into(), player.lists.active.is_some()),
+                Act::UseAll => ((if self.narrow_lists() { "♫" } else { tr!("musica.ui.list.all") }).into(), player.lists.active.is_some()),
                 Act::DeleteList => {
                     let exists = self.sel < player.lists.lists.len();
                     let sure = self.confirm_delete == Some(self.sel) && exists;
-                    ((match (sure, self.narrow_lists()) { (true, false) => "¿Seguro?", (true, true) => "¿?", (false, false) => "✕ Borrar", (false, true) => "✕" }).into(), exists)
+                    ((match (sure, self.narrow_lists()) { (true, false) => tr!("musica.ui.list.sure"), (true, true) => tr!("musica.ui.list.sure_short"), (false, false) => tr!("musica.ui.list.delete"), (false, true) => "✕" }).into(), exists)
                 }
                 Act::PlRow(r) => {
                     let list = player.lists.lists.get(self.sel)?;
@@ -3623,7 +3824,7 @@ mod menu {
                             let lead = if here { PLAYING.to_string() } else { String::new() };
                             (format!("{lead}{}. {SEP}{}{SEP}", pos + 1, song.name), true)
                         }
-                        None => (format!("{}. (falta) {SEP}{}{SEP}", pos + 1, e.name), false),
+                        None => (format!("{}. {} {SEP}{}{SEP}", pos + 1, tr!("musica.ui.list.missing"), e.name), false),
                     }
                 }
                 Act::PlUp(r) => {
@@ -3649,7 +3850,7 @@ mod menu {
                     }
                     ("✕".into(), true)
                 }
-                Act::Close => ("Listo".into(), true),
+                Act::Close => (tr!("musica.ui.done").into(), true),
             })
         }
 
@@ -3657,6 +3858,10 @@ mod menu {
             let size = draw.size();
             if size != self.size {
                 self.layout(size);
+            }
+            THEME.store(host.setting_choice("menu_theme").unwrap_or(0) as usize, std::sync::atomic::Ordering::Relaxed);
+            if self.bound.is_none() {
+                self.bound = Some(host.all_keybinds());
             }
             let all = songs();
             self.filter(&all);
@@ -3754,9 +3959,10 @@ mod menu {
             // don't all fit the last ones are left out.
             let keys = self.keys.get_or_insert_with(|| {
                 let bound = host.all_keybinds();
-                let what = [("play", "play"), ("next", "siguiente"), ("previous", "anterior"), ("lyrics", "letra"), ("sooner", "antes"), ("later", "después"), ("playlist", "lista"), ("photo", "foto"), ("menu", "menú")];
+                let what = ["play", "next", "previous", "lyrics", "sooner", "later", "playlist", "photo", "menu"];
                 what.iter()
-                    .filter_map(|&(id, x)| {
+                    .filter_map(|&id| {
+                        let x = tr!(&format!("musica.ui.chip.{id}"));
                         let default = KEYS.iter().find(|(k, _)| *k == id).map(|(_, d)| *d).unwrap_or("");
                         let label = match bound.iter().find(|k| k.owner == ID && k.id == id) {
                             Some(k) => key_label(&k.key, k.modifiers),
@@ -3777,20 +3983,20 @@ mod menu {
                 kx += chip(draw, kx, ly0 + lh0 + 3.0, k, x);
             }
             let with_lyrics = all.iter().filter(|s| s.lyrics.is_some()).count();
-            let left_title = format!("Canciones ({})", all.len());
+            let left_title = tr!("musica.ui.songs_count", all.len());
             panel(draw, self.left, &left_title);
             match player.lists.active.and_then(|i| player.lists.lists.get(i)) {
                 Some(l) => {
                     let width = |t: &str| draw.text_width(t);
-                    let head = fit_parts(&width, "Sonando ahora · ☰ ", &l.name, "", self.right[2] - 12.0);
+                    let head = fit_parts(&width, tr!("musica.ui.now_playing_list"), &l.name, "", self.right[2] - 12.0);
                     panel(draw, self.right, &head);
                 }
-                None => panel(draw, self.right, "Sonando ahora"),
+                None => panel(draw, self.right, tr!("musica.ui.now_playing")),
             }
             // How many have lyrics, at the header's right; shorter, or left out, when tight.
             let [lx, ly, lw, _] = self.left;
             let room = lw - 18.0 - draw.text_width(&left_title);
-            let count = [format!("{with_lyrics} con letra ♫"), format!("{with_lyrics} ♫")].into_iter().find(|c| draw.text_width(c) <= room);
+            let count = [tr!("musica.ui.with_lyrics", with_lyrics), format!("{with_lyrics} ♫")].into_iter().find(|c| draw.text_width(c) <= room);
             if let Some(count) = count {
                 draw.text(&count, [lx + lw - 6.0 - draw.text_width(&count), ly + 4.0], 0xFFC8B8EE, true);
             }
@@ -3835,11 +4041,11 @@ mod menu {
 
             let centre = lx + lw / 2.0;
             if all.is_empty() {
-                for (i, line) in ["No hay canciones todavía.", "Ponlas en PON_TUS_CANCIONES_AQUI,", "abre AGREGAR_CANCIONES.bat", "y pulsa F3+T."].iter().enumerate() {
+                for (i, line) in ["musica.ui.empty.1", "musica.ui.empty.2", "musica.ui.empty.3", "musica.ui.empty.4"].map(|k| tr!(k)).iter().enumerate() {
                     draw.text(line, [centre - draw.text_width(line) / 2.0, self.list_top + 8.0 + i as f32 * 11.0], 0xFFFFFF55, true);
                 }
             } else if self.shown.is_empty() {
-                let line = "Ninguna canción coincide";
+                let line = tr!("musica.ui.no_match");
                 draw.text(line, [centre - draw.text_width(line) / 2.0, self.list_top + 8.0], 0xFFAAAAAA, true);
             }
             if self.search.and_then(|id| self.widgets.text_field(id)).is_some_and(|f| f.value().is_empty())
@@ -3848,7 +4054,7 @@ mod menu {
                 if let Some(f) = self.search.and_then(|id| self.widgets.text_field(id)) {
                     let [fx, fy, fw, fh] = f.rect;
                     let width = |t: &str| draw.text_width(t);
-                    let hint = fit_parts(&width, "", "Buscar artista o título…", "", fw - 8.0);
+                    let hint = fit_parts(&width, "", tr!("musica.ui.search_hint"), "", fw - 8.0);
                     draw.text(&hint, [fx + 4.0, fy + (fh - 8.0) / 2.0], 0xFF777777, false);
                 }
             }
@@ -3858,26 +4064,34 @@ mod menu {
                     if f.value().is_empty() && self.widgets.focused() != self.name_field {
                         let [fx, fy, fw, fh] = f.rect;
                         let width = |t: &str| draw.text_width(t);
-                        let hint = ["Nombre de la lista…", "Nombre…"].into_iter().find(|t| width(t) <= fw - 8.0).map(str::to_string).unwrap_or_else(|| fit_parts(&width, "", "Nombre…", "", fw - 8.0));
+                        let hint = [tr!("musica.ui.list_name_hint"), tr!("musica.ui.name_hint")].into_iter().find(|t| width(t) <= fw - 8.0).map(str::to_string).unwrap_or_else(|| fit_parts(&width, "", tr!("musica.ui.name_hint"), "", fw - 8.0));
                         draw.text(&hint, [fx + 4.0, fy + (fh - 8.0) / 2.0], 0xFF777777, false);
                     }
                 }
                 let hint: &[&str] = match player.lists.lists.get(self.sel) {
-                    None => &["Escribe un nombre arriba", "y pulsa «+ Nueva» para", "crear tu primera lista."],
-                    Some(l) if l.songs.is_empty() => &["Lista vacía: pulsa «+» junto a", "una canción de la izquierda", "para añadirla aquí."],
+                    None => &["musica.ui.hint.first.1", "musica.ui.hint.first.2", "musica.ui.hint.first.3"],
+                    Some(l) if l.songs.is_empty() => &["musica.ui.hint.empty.1", "musica.ui.hint.empty.2", "musica.ui.hint.empty.3"],
                     Some(_) => &[],
                 };
-                for (i, line) in hint.iter().enumerate() {
+                for (i, line) in hint.iter().map(|k| tr!(k)).enumerate() {
                     draw.text(line, [rx + rw / 2.0 - draw.text_width(line) / 2.0, self.pl_top + 6.0 + i as f32 * 11.0], th.soft, true);
                 }
                 // More songs than rows: which ones show, in the free left half of the bottom row
                 // (beside «Listo», never over it).
                 if self.pl_len > self.pl_rows {
-                    let span = format!("{}–{} de {}", self.pl_scroll + 1, (self.pl_scroll + self.pl_rows).min(self.pl_len), self.pl_len);
+                    let span = tr!("musica.ui.span", self.pl_scroll + 1, (self.pl_scroll + self.pl_rows).min(self.pl_len), self.pl_len);
                     let half = (rw - 12.0 - GAP) / 2.0;
                     let my = self.right[1] + self.right[3] - 22.0 + (ROW_H - 8.0) / 2.0;
-                    let more = [format!("{span} · rueda"), span.clone()].into_iter().find(|m| draw.text_width(m) <= half - 4.0).unwrap_or(span);
+                    let more = [tr!("musica.ui.span_wheel", span), span.clone()].into_iter().find(|m| draw.text_width(m) <= half - 4.0).unwrap_or(span);
                     draw.text(&more, [rx + 6.0 + half / 2.0 - draw.text_width(&more) / 2.0, my], th.soft, false);
+                }
+            }
+
+            if self.tab == KEYS_TAB {
+                let [rx, _, rw, _] = self.right;
+                for (i, k) in ["musica.ui.keys.hint", "musica.ui.keys.hint2"].iter().enumerate() {
+                    let line = fit_parts(&|t: &str| draw.text_width(t), "", tr!(k), "", rw - 12.0);
+                    draw.text(&line, [rx + rw / 2.0 - draw.text_width(&line) / 2.0, self.keys_hint_y + i as f32 * 11.0], th.soft, true);
                 }
             }
 
@@ -3885,7 +4099,7 @@ mod menu {
             let inner = rw - 12.0;
             let now_ms = host.millis();
             let (now, time, progress) = match &player.now {
-                Some(p) if p.start.is_none() => (p.song.name.clone(), "Cargando…".to_string(), None),
+                Some(p) if p.start.is_none() => (p.song.name.clone(), tr!("musica.ui.loading").to_string(), None),
                 Some(p) => {
                     let ms = p.ms(now_ms);
                     match p.song.duration {
@@ -3893,11 +4107,11 @@ mod menu {
                         _ => (p.song.name.clone(), clock(ms), None),
                     }
                 }
-                None => ("Nada sonando".to_string(), "Elige una canción de la lista".to_string(), None),
+                None => (tr!("musica.ui.nothing_playing").to_string(), tr!("musica.ui.pick_song").to_string(), None),
             };
             let time = match player.now.as_ref() {
-                Some(p) if p.song.instrumental() => format!("{time}  · instrumental"),
-                Some(p) if p.song.lyrics.is_none() => format!("{time}  · sin letra"),
+                Some(p) if p.song.instrumental() => format!("{time}  · {}", tr!("musica.ui.instrumental")),
+                Some(p) if p.song.lyrics.is_none() => format!("{time}  · {}", tr!("musica.ui.no_lyrics_short")),
                 _ => time,
             };
             // A cover: a square in the song's own colours with a note that beats with the music.
@@ -3947,26 +4161,26 @@ mod menu {
                 }
                 let world = host.setting_choice("lyrics_mode").unwrap_or(0) == 0;
                 let text = match act {
-                    Act::VolDown => format!("Volumen: {}%", host.setting_f64("volume").unwrap_or(100.0).round()),
+                    Act::VolDown => tr!("musica.ui.volume", host.setting_f64("volume").unwrap_or(100.0).round()),
                     Act::SyncDown => {
                         let o = host.setting_f64("lyrics_offset").unwrap_or(0.0) / 1000.0;
-                        if o.abs() < 0.001 { "Sincronía: exacta".to_string() } else if o > 0.0 { format!("Letra antes: {o:.2} s") } else { format!("Letra después: {:.2} s", -o) }
+                        if o.abs() < 0.001 { tr!("musica.ui.sync_exact").to_string() } else if o > 0.0 { tr!("musica.ui.sync_sooner", format!("{o:.2}")) } else { tr!("musica.ui.sync_later", format!("{:.2}", -o)) }
                     }
-                    Act::SizeDown => format!("Tamaño de letra: {:.1}", host.setting_f64("lyrics_size").unwrap_or(2.0)),
+                    Act::SizeDown => tr!("musica.ui.size", format!("{:.1}", host.setting_f64("lyrics_size").unwrap_or(2.0))),
                     Act::SongSyncDown => {
                         let o = player.now.as_ref().and_then(|p| player.song_offset.get(&p.song.slot)).copied().unwrap_or(0) as f64 / 1000.0;
-                        if player.now.is_none() { "Esta canción: -".to_string() } else if o.abs() < 0.001 { "Esta canción: exacta".to_string() } else if o > 0.0 { format!("Esta canción: {o:.2} s antes") } else { format!("Esta canción: {:.2} s después", -o) }
+                        if player.now.is_none() { tr!("musica.ui.song_sync_none").to_string() } else if o.abs() < 0.001 { tr!("musica.ui.song_sync_exact").to_string() } else if o > 0.0 { tr!("musica.ui.song_sync_sooner", format!("{o:.2}")) } else { tr!("musica.ui.song_sync_later", format!("{:.2}", -o)) }
                     }
-                    Act::AlphaDown => format!("Opacidad de la letra: {}%", host.setting_f64("lyrics_opacity").unwrap_or(100.0).round()),
-                    Act::DistDown if world => format!("Distancia: {:.1} bloques", host.setting_f64("lyrics_distance").unwrap_or(5.0)),
-                    Act::LinesDown if world => format!("Líneas a la vez: {}", host.setting_f64("lyrics_lines").unwrap_or(3.0) as i64),
-                    Act::StyleDown => format!("Estilo: {}", STYLE_NAMES[(host.setting_choice("lyrics_style").unwrap_or(1) as usize).min(STYLE_NAMES.len() - 1)]),
-                    Act::ColorDown => format!("Color: {}", COLOR_NAMES[(host.setting_choice("lyrics_color").unwrap_or(0) as usize).min(COLOR_NAMES.len() - 1)]),
-                    Act::FxDown => format!("Efecto: {}", FX_NAMES[(host.setting_choice("rhythm_fx").unwrap_or(14) as usize).min(FX_NAMES.len() - 1)]),
-                    Act::SourceDown => format!("Ritmo según: {}", SOURCE_NAMES[(host.setting_choice("rhythm_source").unwrap_or(0) as usize).min(SOURCE_NAMES.len() - 1)]),
-                    Act::TtfDown => format!("Fuente: {}", TTF_NAMES[ttf_setting(host)]),
-                    Act::FontDown if ttf_setting(host) > 0 => "Letras especiales: solo con Minecraft".to_string(),
-                    Act::FontDown => format!("Letras especiales: {}", FONT_NAMES[(host.setting_choice("lyrics_font").unwrap_or(0) as usize).min(FONT_NAMES.len() - 1)]),
+                    Act::AlphaDown => tr!("musica.ui.opacity", host.setting_f64("lyrics_opacity").unwrap_or(100.0).round()),
+                    Act::DistDown if world => tr!("musica.ui.distance", format!("{:.1}", host.setting_f64("lyrics_distance").unwrap_or(5.0))),
+                    Act::LinesDown if world => tr!("musica.ui.lines", host.setting_f64("lyrics_lines").unwrap_or(3.0) as i64),
+                    Act::StyleDown => tr!("musica.ui.style", option_name("style", &STYLE_KEYS, host.setting_choice("lyrics_style").unwrap_or(1) as usize)),
+                    Act::ColorDown => tr!("musica.ui.color", option_name("color", &COLOR_KEYS, host.setting_choice("lyrics_color").unwrap_or(0) as usize)),
+                    Act::FxDown => tr!("musica.ui.fx", option_name("fx", &FX_KEYS, host.setting_choice("rhythm_fx").unwrap_or(14) as usize)),
+                    Act::SourceDown => tr!("musica.ui.source", option_name("source", &SOURCE_KEYS, host.setting_choice("rhythm_source").unwrap_or(0) as usize)),
+                    Act::TtfDown => tr!("musica.ui.ttf", ttf_name(ttf_setting(host))),
+                    Act::FontDown if ttf_setting(host) > 0 => tr!("musica.ui.font_only_mc").to_string(),
+                    Act::FontDown => tr!("musica.ui.font", option_name("font", &FONT_KEYS, host.setting_choice("lyrics_font").unwrap_or(0) as usize)),
                     Act::ListPrev => match player.lists.lists.get(self.sel) {
                         Some(l) => {
                             let width = |t: &str| draw.text_width(t);
@@ -3974,11 +4188,11 @@ mod menu {
                             let tail = format!(" ({})", l.songs.len());
                             fit_parts(&width, &head, &l.name, &tail, (self.right[2] - 12.0) - 40.0 - 8.0)
                         }
-                        None => "Aún no tienes listas".to_string(),
+                        None => tr!("musica.ui.no_lists").to_string(),
                     },
                     Act::RhythmDown => {
                         let r = host.setting_f64("rhythm").unwrap_or(60.0);
-                        if r < 1.0 { "Ritmo: apagado".to_string() } else { format!("Ritmo: {}%", r.round()) }
+                        if r < 1.0 { tr!("musica.ui.rhythm_off").to_string() } else { tr!("musica.ui.rhythm", r.round()) }
                     }
                     _ => continue,
                 };
@@ -3992,7 +4206,7 @@ mod menu {
                 let [px, py, pw, ph] = self.preview[self.tab];
                 draw.fill([px, py, pw, ph], 0x60000000);
                 draw.fill([px, py, pw, 1.0], 0x40FFFFFF);
-                draw.text("Vista previa", [px + 3.0, py + 2.0], th.soft, false);
+                draw.text(tr!("musica.ui.preview"), [px + 3.0, py + 2.0], th.soft, false);
                 // A pretend beat (120 per minute) so the rhythm shows too.
                 let ph2 = (host.millis() % 500) as f32 / 500.0;
                 let beat = match player.now.as_ref().and_then(|p| p.song.energy.as_ref().map(|r| r.beat(p.ms(host.millis())))) {
@@ -4003,8 +4217,8 @@ mod menu {
                 let cycle = 3800i64;
                 let e = (host.millis() % cycle as u64) as i64;
                 let ttf_pick = ttf_setting(host);
-                let font = if ttf_pick > 0 { 0 } else { (host.setting_choice("lyrics_font").unwrap_or(0) as usize).min(FONT_NAMES.len() - 1) };
-                let sample_s = styled("Así se ve tu letra ♪", font);
+                let font = if ttf_pick > 0 { 0 } else { (host.setting_choice("lyrics_font").unwrap_or(0) as usize).min(FONT_KEYS.len() - 1) };
+                let sample_s = styled(tr!("musica.ui.preview_text"), font);
                 let sample = sample_s.as_str();
                 set_bold(font == 1);
                 prepare_ttf(host, ttf_pick, sample);
@@ -4014,6 +4228,9 @@ mod menu {
                 let _ = draw.push_clip([px, py, pw, ph]);
                 let cy = py + 6.0 + ph / 2.0;
                 render_line(draw, sample, px + pw / 2.0, cy, scale, 1.0, &look, 0.0, Some(e - 300), 2200, pw * 0.95, &[]);
+                if host.setting_bool("sparks").unwrap_or(false) {
+                    sparks(draw, &look, px + pw / 2.0, cy, pw * 0.7, scale.min(1.5));
+                }
                 let _ = draw.pop_clip();
                 set_ttf(0);
                 if look.bpm > 0.0 {
@@ -4031,7 +4248,7 @@ mod menu {
             for (id, act, _) in &self.acts {
                 if let Act::Tab(t) = act {
                     if self.widgets.button(*id).is_some_and(|b| b.rect != OFF && over(b.rect)) {
-                        tip = Some(TABS[*t].to_string());
+                        tip = Some(tr!(TABS[*t]).to_string());
                     }
                 }
             }
@@ -4044,6 +4261,8 @@ mod menu {
         }
 
         pub fn pressed(&mut self, host: &dyn ClientHost, at: [f32; 2], button: i32, modifiers: u32, player: &mut Player) -> bool {
+            // A click while a key waits for its new key leaves it as it was.
+            self.binding = None;
             let outcome = self.widgets.mouse_pressed(host, at, button, modifiers);
             if let Outcome::Pressed(id) = outcome {
                 if let Some(&(_, act, _)) = self.acts.iter().find(|(w, _, _)| *w == id) {
@@ -4054,6 +4273,18 @@ mod menu {
         }
 
         pub fn key(&mut self, host: &dyn ClientHost, key: &str, modifiers: u32, player: &mut Player) -> bool {
+            // Teclas: the key pressed becomes the new one; Escape leaves it as it was (and
+            // doesn't close the menu). Shift, Ctrl and Alt alone wait for the key they go with.
+            if let Some(i) = self.binding {
+                if key == "key.keyboard.escape" {
+                    self.binding = None;
+                    player.toast(tr!("musica.ui.keys.cancelled"));
+                } else if !is_modifier_key(key) && key != "key.keyboard.unknown" {
+                    self.binding = None;
+                    self.rebind.push((KEY_ORDER[i], key.to_string(), modifiers & 7));
+                }
+                return true;
+            }
             let focused = self.focused_search();
             let naming = self.name_field.is_some() && self.widgets.focused() == self.name_field;
             let outcome = self.widgets.key_pressed(host, key, modifiers);
@@ -4119,16 +4350,19 @@ mod menu {
                     if !player.lists_ready(host) {
                         return;
                     }
-                    match player.lists.create(&self.typed_name()) {
+                    // An empty name becomes "My list N" in the player's language.
+                    let typed = playlists::clean_name(&self.typed_name());
+                    let name = if typed.is_empty() { tr!("musica.ui.list.default_name", n + 1) } else { typed };
+                    match player.lists.create(&name) {
                         Some(i) => {
                             self.sel = i;
                             self.pl_scroll = 0;
                             self.clear_name();
                             self.widgets.set_focus(host, None);
                             player.lists_changed(host, false);
-                            player.toast(&format!("Lista «{}» creada: pulsa «+» en las canciones para añadirlas", name_of(player, i)));
+                            player.toast(&tr!("musica.ui.list.created", name_of(player, i)));
                         }
-                        None => player.toast(&format!("Ya tienes el máximo de listas ({})", playlists::MAX_LISTS)),
+                        None => player.toast(&tr!("musica.ui.list.max", playlists::MAX_LISTS)),
                     }
                 }
                 Act::RenameList => {
@@ -4139,9 +4373,9 @@ mod menu {
                         self.clear_name();
                         self.widgets.set_focus(host, None);
                         player.lists_changed(host, false);
-                        player.toast(&format!("Ahora se llama «{}»", name_of(player, self.sel)));
+                        player.toast(&tr!("musica.ui.list.renamed", name_of(player, self.sel)));
                     } else {
-                        player.toast("Ese nombre no vale o ya lo tiene otra lista");
+                        player.toast(tr!("musica.ui.list.bad_name"));
                     }
                 }
                 Act::UseList => {
@@ -4156,7 +4390,7 @@ mod menu {
                     }
                     if self.confirm_delete != Some(self.sel) {
                         self.confirm_delete = Some(self.sel);
-                        player.toast(&format!("Pulsa «¿Seguro?» para borrar la lista «{}»", name_of(player, self.sel)));
+                        player.toast(&tr!("musica.ui.list.confirm", name_of(player, self.sel)));
                         return;
                     }
                     self.confirm_delete = None;
@@ -4168,7 +4402,7 @@ mod menu {
                     self.sel = self.sel.min(player.lists.lists.len().saturating_sub(1));
                     self.pl_scroll = 0;
                     player.lists_changed(host, true);
-                    player.toast(&format!("Lista «{name}» borrada (tus canciones siguen en el paquete)"));
+                    player.toast(&tr!("musica.ui.list.deleted", name));
                 }
                 Act::AddRow(r) => {
                     let Some(&slot) = self.shown.get(self.scroll + r) else { return };
@@ -4180,14 +4414,14 @@ mod menu {
                     let list = name_of(player, self.sel);
                     if let Some(pos) = player.lists.position(self.sel, slot, &song.name) {
                         player.lists.remove(self.sel, pos);
-                        player.toast(&format!("Quitada de «{list}»: {}", song.name));
+                        player.toast(&tr!("musica.ui.list.removed", list, song.name));
                     } else if player.lists.add(self.sel, slot, &song.name) {
-                        player.toast(&format!("Añadida a «{list}»: {}", song.name));
+                        player.toast(&tr!("musica.ui.list.added", list, song.name));
                         // Show the song just added at the end of the list.
                         let len = player.lists.lists[self.sel].songs.len();
                         self.pl_scroll = len.saturating_sub(self.pl_rows);
                     } else {
-                        player.toast(&format!("La lista ya tiene el máximo de {} canciones", playlists::MAX_SONGS));
+                        player.toast(&tr!("musica.ui.list.full", playlists::MAX_SONGS));
                         return;
                     }
                     player.lists_changed(host, false);
@@ -4208,7 +4442,7 @@ mod menu {
                             }
                             player.play_slot(host, slot);
                         }
-                        None => player.toast("Esa canción ya no está en el paquete Mi Música"),
+                        None => player.toast(tr!("musica.ui.list.song_gone")),
                     }
                 }
                 Act::PlUp(r) | Act::PlDown(r) => {
@@ -4265,6 +4499,7 @@ mod menu {
                 Act::Next => player.step(host, 1),
                 Act::Tab(t) => {
                     self.tab = t;
+                    self.binding = None;
                     self.confirm_delete = None;
                     if t != LISTS && self.name_field.is_some() && self.widgets.focused() == self.name_field {
                         self.widgets.set_focus(host, None);
@@ -4280,13 +4515,13 @@ mod menu {
                 Act::SyncDown | Act::SyncUp => {
                     nudge("lyrics_offset", 0.0, if act == Act::SyncUp { 50.0 } else { -50.0 }, -2000.0, 2000.0)
                 }
-                Act::SongSyncDown | Act::SongSyncUp => player.nudge_song(if act == Act::SongSyncUp { 50 } else { -50 }),
+                Act::SongSyncDown | Act::SongSyncUp => player.nudge_song(host, if act == Act::SongSyncUp { 50 } else { -50 }),
                 Act::AlphaDown | Act::AlphaUp => {
                     nudge("lyrics_opacity", 100.0, if act == Act::AlphaUp { 10.0 } else { -10.0 }, 10.0, 100.0)
                 }
                 Act::Crossfade => flip("crossfade", true),
-                Act::Layout => cycle("world_layout", 0, LAYOUT_NAMES.len() as u32, 1),
-                Act::Facing => cycle("world_facing", 0, FACING_NAMES.len() as u32, 1),
+                Act::Layout => cycle("world_layout", 0, LAYOUT_KEYS.len() as u32, 1),
+                Act::Facing => cycle("world_facing", 0, FACING_KEYS.len() as u32, 1),
                 Act::SizeDown | Act::SizeUp => {
                     nudge("lyrics_size", 2.0, if act == Act::SizeUp { 0.5 } else { -0.5 }, 1.0, 4.0)
                 }
@@ -4299,20 +4534,30 @@ mod menu {
                 Act::RhythmDown | Act::RhythmUp => {
                     nudge("rhythm", 60.0, if act == Act::RhythmUp { 10.0 } else { -10.0 }, 0.0, 100.0)
                 }
-                Act::StyleDown | Act::StyleUp => cycle("lyrics_style", 1, STYLE_NAMES.len() as u32, if act == Act::StyleUp { 1 } else { -1 }),
-                Act::ColorDown | Act::ColorUp => cycle("lyrics_color", 0, COLOR_NAMES.len() as u32, if act == Act::ColorUp { 1 } else { -1 }),
+                Act::StyleDown | Act::StyleUp => cycle("lyrics_style", 1, STYLE_KEYS.len() as u32, if act == Act::StyleUp { 1 } else { -1 }),
+                Act::ColorDown | Act::ColorUp => cycle("lyrics_color", 0, COLOR_KEYS.len() as u32, if act == Act::ColorUp { 1 } else { -1 }),
                 Act::Mode => cycle("lyrics_mode", 0, 2, 1),
                 Act::Place => cycle("lyrics_place", 2, 3, 1),
                 Act::Corner => cycle("widget_corner", 0, 2, 1),
                 Act::Lyrics => flip("lyrics", true),
                 Act::Context => flip("lyrics_context", true),
                 Act::Boxed => flip("lyrics_box", false),
-                Act::FxDown | Act::FxUp => cycle("rhythm_fx", 14, FX_NAMES.len() as u32, if act == Act::FxUp { 1 } else { -1 }),
-                Act::SourceDown | Act::SourceUp => cycle("rhythm_source", 0, SOURCE_NAMES.len() as u32, if act == Act::SourceUp { 1 } else { -1 }),
+                Act::FxDown | Act::FxUp => cycle("rhythm_fx", 14, FX_KEYS.len() as u32, if act == Act::FxUp { 1 } else { -1 }),
+                Act::SourceDown | Act::SourceUp => cycle("rhythm_source", 0, SOURCE_KEYS.len() as u32, if act == Act::SourceUp { 1 } else { -1 }),
                 Act::TtfDown | Act::TtfUp => cycle("lyrics_ttf", 0, TTF_KEYS.len() as u32, if act == Act::TtfUp { 1 } else { -1 }),
-                Act::FontDown | Act::FontUp => cycle("lyrics_font", 0, FONT_NAMES.len() as u32, if act == Act::FontUp { 1 } else { -1 }),
+                Act::FontDown | Act::FontUp => cycle("lyrics_font", 0, FONT_KEYS.len() as u32, if act == Act::FontUp { 1 } else { -1 }),
                 Act::Banner => flip("banner", true),
                 Act::Visualizer => cycle("visualizer", 0, 3, 1),
+                Act::Sparks => flip("sparks", false),
+                Act::Theme => cycle("menu_theme", 0, THEME_KEYS.len() as u32, 1),
+                Act::Bind(i) => {
+                    self.widgets.set_focus(host, None);
+                    self.binding = Some(i);
+                }
+                Act::Reset if self.tab == KEYS_TAB => {
+                    self.binding = None;
+                    self.rebind.push(("", String::new(), 0));
+                }
                 Act::Shuffle => {
                     flip("shuffle", false);
                     let all = songs();
@@ -4326,8 +4571,8 @@ mod menu {
                     let defaults: &[(&str, &str)] = match self.tab {
                         0 => &[("volume", "100"), ("lyrics_offset", "0"), ("shuffle", "false"), ("repeat", "0"), ("widget", "true"), ("widget_corner", "0"), ("crossfade", "true"), ("banner", "true"), ("mute_game_music", "true")],
                         1 => &[("lyrics", "true"), ("lyrics_mode", "0"), ("lyrics_size", "2"), ("lyrics_opacity", "100"), ("lyrics_distance", "5"), ("lyrics_lines", "3"), ("lyrics_place", "2"), ("lyrics_context", "true"), ("world_layout", "0"), ("world_facing", "0")],
-                        2 => &[("lyrics_style", "1"), ("lyrics_color", "0"), ("lyrics_ttf", "0"), ("lyrics_font", "0"), ("lyrics_box", "false")],
-                        _ => &[("rhythm_fx", "14"), ("rhythm_source", "0"), ("rhythm", "60"), ("visualizer", "0")],
+                        2 => &[("lyrics_style", "1"), ("lyrics_color", "0"), ("lyrics_ttf", "0"), ("lyrics_font", "0"), ("lyrics_box", "false"), ("menu_theme", "0")],
+                        _ => &[("rhythm_fx", "14"), ("rhythm_source", "0"), ("rhythm", "60"), ("visualizer", "0"), ("sparks", "false")],
                     };
                     for (k, v) in defaults {
                         host.set_setting(ID, k, v);
@@ -4377,37 +4622,37 @@ pub fn key_label(name: &str, modifiers: u32) -> Option<String> {
             "left.bracket" => "[".to_string(),
             "right.bracket" => "]".to_string(),
             "backslash" => "\\".to_string(),
-            "space" => "Espacio".to_string(),
-            "tab" => "Tab".to_string(),
-            "enter" => "Intro".to_string(),
-            "backspace" => "Retroceso".to_string(),
-            "delete" => "Supr".to_string(),
-            "insert" => "Insert".to_string(),
-            "home" => "Inicio".to_string(),
-            "end" => "Fin".to_string(),
-            "page.up" => "RePág".to_string(),
-            "page.down" => "AvPág".to_string(),
+            "space" => tr!("musica.ui.key.space").to_string(),
+            "tab" => tr!("musica.ui.key.tab").to_string(),
+            "enter" => tr!("musica.ui.key.enter").to_string(),
+            "backspace" => tr!("musica.ui.key.backspace").to_string(),
+            "delete" => tr!("musica.ui.key.delete").to_string(),
+            "insert" => tr!("musica.ui.key.insert").to_string(),
+            "home" => tr!("musica.ui.key.home").to_string(),
+            "end" => tr!("musica.ui.key.end").to_string(),
+            "page.up" => tr!("musica.ui.key.page_up").to_string(),
+            "page.down" => tr!("musica.ui.key.page_down").to_string(),
             "up" => "↑".to_string(),
             "down" => "↓".to_string(),
             "left" => "←".to_string(),
             "right" => "→".to_string(),
             k => match k.strip_prefix("keypad.") {
-                Some(n) => format!("Num {}", n.to_uppercase()),
+                Some(n) => tr!("musica.ui.key.keypad", n.to_uppercase()),
                 None => k.replace('.', " ").to_uppercase(),
             },
         }
     } else if let Some(m) = name.strip_prefix("key.mouse.") {
         match m {
-            "left" => "Clic izq.".to_string(),
-            "right" => "Clic der.".to_string(),
-            "middle" => "Clic central".to_string(),
-            m => format!("Ratón {m}"),
+            "left" => tr!("musica.ui.key.mouse_left").to_string(),
+            "right" => tr!("musica.ui.key.mouse_right").to_string(),
+            "middle" => tr!("musica.ui.key.mouse_middle").to_string(),
+            m => tr!("musica.ui.key.mouse_n", m),
         }
     } else {
         return None;
     };
     let mut out = String::new();
-    for (bit, name) in [(2, "Ctrl+"), (1, "Mayús+"), (4, "Alt+")] {
+    for (bit, name) in [(2, tr!("musica.ui.key.ctrl")), (1, tr!("musica.ui.key.shift")), (4, tr!("musica.ui.key.alt"))] {
         if modifiers & bit != 0 {
             out.push_str(name);
         }
@@ -4416,11 +4661,48 @@ pub fn key_label(name: &str, modifiers: u32) -> Option<String> {
     Some(out)
 }
 
+/// A key that only goes with another (Shift, Ctrl, Alt, the system key): not a key of its own
+/// when rebinding in the menu.
+pub fn is_modifier_key(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("key.keyboard."),
+        Some("left.shift" | "right.shift" | "left.control" | "right.control" | "left.alt" | "right.alt" | "left.win" | "right.win" | "left.super" | "right.super")
+    )
+}
+
 /// The key the player has for the mod's key `id` now, as it reads (`J` by default for the menu).
 pub fn bound_key(host: &dyn ClientHost, id: &str) -> Option<String> {
     let all = host.all_keybinds();
     let k = all.iter().find(|k| k.owner == ID && k.id == id)?;
     key_label(&k.key, k.modifiers)
+}
+
+/// Makes the menu's key changes (`(id, key, modifiers)`; an empty id: every key back to its
+/// default) and says how it went.
+fn rebind_keys(host: &mut dyn ClientHost, changes: &[(&'static str, String, u32)]) -> Option<String> {
+    let mut msg = None;
+    for (id, key, mods) in changes {
+        if id.is_empty() {
+            let ok = KEYS.iter().all(|(k, default)| host.set_keybind(ID, k, default, 0));
+            msg = Some(if ok { tr!("musica.ui.keys.reset_done") } else { tr!("musica.ui.keys.failed") }.to_string());
+            continue;
+        }
+        if !host.set_keybind(ID, id, key, *mods) {
+            msg = Some(tr!("musica.ui.keys.failed").to_string());
+            continue;
+        }
+        let name = tr!(&format!("musica.ui.chip.{id}"));
+        let label = key_label(key, *mods).unwrap_or_else(|| key.clone());
+        // Another binding on the same key: said, so the player knows both will act.
+        let others: Vec<String> = host
+            .all_keybinds()
+            .into_iter()
+            .filter(|k| k.key == *key && k.modifiers == *mods && !(k.owner == ID && k.id == *id))
+            .map(|k| k.label)
+            .collect();
+        msg = Some(if others.is_empty() { tr!("musica.ui.keys.changed", name, label) } else { tr!("musica.ui.keys.conflict", name, label, others.join(", ")) });
+    }
+    msg
 }
 
 fn key(id: &str, default: &str) -> KeyRegistration {
@@ -4454,6 +4736,18 @@ impl Hooks for Musica {
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
+        // The mod's text follows the game's language; the key names read again when it changes.
+        if lang::sync(&*host) {
+            lock(&self.menu).keys_changed();
+        }
+        let rebind = std::mem::take(&mut lock(&self.menu).rebind);
+        if !rebind.is_empty() {
+            let msg = rebind_keys(host, &rebind);
+            lock(&self.menu).keys_changed();
+            if let Some(msg) = msg {
+                lock(&self.player).toast(&msg);
+            }
+        }
         let play = host.consume_click(ID, "play");
         let next = host.consume_click(ID, "next");
         let prev = host.consume_click(ID, "previous");
@@ -4463,10 +4757,10 @@ impl Hooks for Musica {
         let list = host.consume_click(ID, "playlist");
         if host.consume_click(ID, "photo") {
             let msg = match host.request_screenshot() {
-                Ok(()) => "Foto guardada en la carpeta screenshots",
-                Err(mod_api::ScreenshotError::Busy) => "Espera, ya se está sacando una foto",
-                Err(mod_api::ScreenshotError::BudgetExhausted) => "Ya sacaste demasiadas fotos en esta sesión",
-                Err(_) => "No se pudo sacar la foto",
+                Ok(()) => tr!("musica.ui.photo.saved"),
+                Err(mod_api::ScreenshotError::Busy) => tr!("musica.ui.photo.busy"),
+                Err(mod_api::ScreenshotError::BudgetExhausted) => tr!("musica.ui.photo.budget"),
+                Err(_) => tr!("musica.ui.photo.failed"),
             };
             lock(&self.player).toast(msg);
         }
@@ -4484,13 +4778,13 @@ impl Hooks for Musica {
         let mut player = lock(&self.player);
         if lyr {
             let on = host.setting_bool("lyrics").unwrap_or(true);
-            player.toast(if on { "Letras: visibles" } else { "Letras: ocultas" });
+            player.toast(if on { tr!("musica.ui.lyrics_shown") } else { tr!("musica.ui.lyrics_hidden") });
         }
         if sooner {
-            player.nudge_song(100);
+            player.nudge_song(&*host, 100);
         }
         if later {
-            player.nudge_song(-100);
+            player.nudge_song(&*host, -100);
         }
         if list {
             player.cycle_list(&*host);
@@ -4656,6 +4950,20 @@ mod tests {
         }
         let mut used = std::collections::BTreeSet::new();
         used.insert("musica.key.category".to_string());
+        // Every `musica.*` key written out in the code (the menu's and messages' lines)...
+        for src in [include_str!("lib.rs"), include_str!("lang.rs")] {
+            for (at, _) in src.match_indices("\"musica.") {
+                let rest = &src[at + 1..];
+                let part = &rest[..rest.find('"').unwrap_or(0)];
+                if part.len() > 7 && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') && !part.ends_with('.') {
+                    used.insert(part.to_string());
+                }
+            }
+        }
+        // ...and those made from a name: each key's chip, the settings' options (below).
+        for (id, _) in KEYS {
+            used.insert(format!("musica.ui.chip.{id}"));
+        }
         for (id, _) in KEYS {
             used.insert(format!("musica.key.{id}"));
         }
@@ -4679,14 +4987,71 @@ mod tests {
         }
     }
 
+    /// 1.16.0: the text the player reads comes from the lang files, so no Spanish line is left
+    /// in the code (outside the tests and comments): no accented letter, ¿ ¡ « », or common
+    /// Spanish word in a string. Letter tables and search folding are not text to read.
+    #[test]
+    fn no_spanish_text_left_in_the_code() {
+        let src = include_str!("lib.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        // The vowels syllables are counted by, and the pack's folder of song names.
+        let allowed = ["aeiouyáéíóúüàèìòùâêîôûäëïöãõ", "canciones"];
+        let words = ["el", "la", "los", "las", "de", "del", "una", "con", "sin", "para", "pulsa", "canción", "canciones", "letra", "lista", "listas", "música", "ahora", "todas", "tus", "aún", "esta", "esa"];
+        let mut found = Vec::new();
+        for line in code.lines() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            // A '"' character is not the start of a string.
+            let line = line.replace("'\"'", "' '");
+            for (k, part) in line.split('"').enumerate() {
+                if k % 2 == 0 || allowed.contains(&part) || part.contains("ɐqɔ") || part.starts_with("abcdefghijklmnopqrstuvwxyz") {
+                    continue;
+                }
+                let accent = part.chars().any(|c| "áéíóúÁÉÍÓÚñÑ¿¡«»".contains(c));
+                let lower = part.to_lowercase();
+                let word = lower.split(|c: char| !c.is_alphabetic()).any(|w| words.contains(&w));
+                if accent || word {
+                    found.push(part.to_string());
+                }
+            }
+        }
+        assert!(found.is_empty(), "Spanish text in the code: {found:?}");
+    }
+
+    #[test]
+    fn offsets_kept_apart_from_the_lrc() {
+        let saved = vec![SavedOffset { name: "Artista - Canción".into(), lrc: 250, delta: -300 }, SavedOffset { name: "Otra".into(), lrc: 0, delta: 100 }];
+        let text = serialize_offsets(&saved);
+        assert_eq!(parse_offsets(&text), saved);
+        // The .lrc as it was: the delay comes back.
+        assert_eq!(saved_delta(&saved, "artista - canción", 250), Some(-300));
+        // The .lrc's offset changed (saved in PREPARAR): the delay goes, never counted twice.
+        assert_eq!(saved_delta(&saved, "Artista - Canción", -50), Some(0));
+        assert_eq!(saved_delta(&saved, "Nadie", 0), None);
+        assert!(parse_offsets("# hola\nbasura\n0\t0\tcero\nx\t1\tmal\n").is_empty());
+    }
+
+    #[test]
+    fn menu_names_come_from_the_settings() {
+        assert_eq!(option_name("style", &STYLE_KEYS, 1), "Karaoke");
+        assert_eq!(option_name("color", &COLOR_KEYS, 999), "Rainbow");
+        assert_eq!(option_name("theme", &THEME_KEYS, 0), "Purple");
+        assert_eq!(ttf_name(11), "Permanent Marker");
+        assert_eq!(tr!("musica.ui.list.added", "Rock", "Song"), "Added to «Rock»: Song");
+    }
+
     #[test]
     fn key_names_read_well() {
         assert_eq!(key_label("key.keyboard.j", 0).as_deref(), Some("J"));
         assert_eq!(key_label("key.keyboard.comma", 0).as_deref(), Some(","));
         assert_eq!(key_label("key.keyboard.period", 0).as_deref(), Some("."));
         assert_eq!(key_label("key.keyboard.keypad.5", 0).as_deref(), Some("Num 5"));
-        assert_eq!(key_label("key.keyboard.f6", 3).as_deref(), Some("Ctrl+Mayús+F6"));
-        assert_eq!(key_label("key.mouse.4", 0).as_deref(), Some("Ratón 4"));
+        assert_eq!(key_label("key.keyboard.f6", 3).as_deref(), Some("Ctrl+Shift+F6"));
+        assert_eq!(key_label("key.mouse.4", 0).as_deref(), Some("Mouse 4"));
+        assert_eq!(key_label("key.keyboard.space", 0).as_deref(), Some("Space"));
+        assert!(is_modifier_key("key.keyboard.left.shift") && !is_modifier_key("key.keyboard.m"));
         assert_eq!(key_label("key.keyboard.unknown", 0), None);
         assert_eq!(key_label("nada", 0), None);
         for (_, default) in KEYS {
@@ -4764,15 +5129,13 @@ mod tests {
 
     #[test]
     fn every_font_writes_something() {
-        for f in 0..FONT_NAMES.len() {
+        for f in 0..FONT_KEYS.len() {
             let out = styled("Hola Mundo 123", f);
             assert!(!out.trim().is_empty(), "font {f}");
         }
         assert_eq!(styled("abc", 34), "αβς");
         assert_eq!(styled("ab", 38), "ba");
         assert_eq!(styled("hola", 39), "HoLa");
-        assert_eq!(STYLE_KEYS.len(), STYLE_NAMES.len());
-        assert_eq!(FX_KEYS.len(), FX_NAMES.len());
         assert_eq!(COLOR_KEYS.len(), COLORS.len() + 1);
     }
 
@@ -4791,14 +5154,15 @@ mod tests {
     fn every_style_draws_without_panic() {
         let mut d = Rec;
         assert_eq!(tw(&d, "abc"), 18.0);
-        for style in 0..STYLE_NAMES.len() {
-            for fxi in 0..FX_NAMES.len() {
+        for style in 0..STYLE_KEYS.len() {
+            for fxi in 0..FX_KEYS.len() {
                 for &(bpm, music) in &[(0.0f32, false), (120.0, true)] {
                     let look = Look { style, fx: fxi, rhythm: 0.8, bpm, music, tempo: 0.7, phase: 0.3, count: 5.0, t: 3.3, kick: 0.9, level: 0.5, ..Default::default() };
                     for &e in &[None, Some(-500i64), Some(0), Some(150), Some(900), Some(5000)] {
                         for txt in ["DAKARA BAKIBAKI PAWAACHIISANA YUME WO MAMORINUKUTAME NI", "a", "♪ hola ♪", ""] {
                             render_line(&mut d, txt, 240.0, 130.0, 2.0, 1.0, &look, 0.2, e, 2400, 400.0, &[]);
                             render_line(&mut d, txt, 240.0, 130.0, 0.3, 1.0, &look, 0.2, e, 0, 10.0, &[0, 100]);
+                            sparks(&mut d, &look, 240.0, 130.0, 200.0, 2.0);
                         }
                     }
                 }
