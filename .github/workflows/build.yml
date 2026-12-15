@@ -1,0 +1,141 @@
+name: Compilar y verificar
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Compilar solo este build (vacío = los activados en .github/horizon-builds.json)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verificaciones
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Versiones, JSON y changelog
+        run: python3 .github/scripts/verify.py "${GITHUB_REF_NAME}"
+      - name: Builds a compilar
+        id: matrix
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          builds = json.load(open(".github/horizon-builds.json"))["builds"]
+          only = os.environ.get("ONLY", "").strip()
+          chosen = [b for b in builds if (b["name"] == only if only else b.get("enabled", True))]
+          if not chosen:
+              raise SystemExit(f"Ningún build coincide con '{only}'")
+          print("matrix=" + json.dumps({"include": chosen}))
+          PY
+
+  build:
+    name: Compilar (${{ matrix.name }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.verify.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src --target wasm32-unknown-unknown
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Código de Horizon (${{ matrix.horizon_commit }})
+        run: |
+          mkdir -p horizon
+          curl -fsSL "https://codeload.github.com/horizon-rust/horizon/tar.gz/${{ matrix.horizon_commit }}" | tar xz --strip-components=1 -C horizon
+
+      - name: Caché de cargo-horizon-mod
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            horizon/target
+          key: horizon-tool-${{ matrix.horizon_commit }}-${{ env.RUST_TOOLCHAIN }}
+
+      - name: Compilar cargo-horizon-mod
+        working-directory: horizon
+        run: |
+          cargo build --release --locked -p cargo-horizon-mod
+          echo "$PWD/target/release" >> "$GITHUB_PATH"
+
+      - name: Preparar el mod
+        id: prep
+        run: |
+          if [ "${{ matrix.mode }}" = "checkout" ]; then
+            dir=horizon/tools/fixtures/musica_ci
+            rm -rf "$dir" && mkdir -p "$dir"
+            (cd mod && tar cf - --exclude=./.git --exclude=./.github .) | tar xf - -C "$dir"
+            sed -i 's#^horizon-mod-api = .*#horizon-mod-api = { path = "../../../crates/horizon-mod-api" }#' "$dir/Cargo.toml"
+            sed -i 's#^sdk = ".*"#sdk = "${{ matrix.horizon_commit }}"#' "$dir/Cargo.toml"
+          else
+            dir=mod
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Compilar el mod
+        working-directory: ${{ steps.prep.outputs.dir }}
+        run: cargo horizon-mod build --wasm
+
+      - name: Verificar el .hmod
+        working-directory: ${{ steps.prep.outputs.dir }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' horizon-mod.toml | head -1)
+          out="musica-${version}${{ matrix.asset_suffix }}.hmod"
+          cp target/horizon-mod/musica.hmod "$GITHUB_WORKSPACE/$out"
+          cargo horizon-mod check "$GITHUB_WORKSPACE/$out"
+          (cd "$GITHUB_WORKSPACE" && sha256sum "$out" | tee "$out.sha256")
+          echo "OUT=$out" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.OUT }}
+          path: |
+            ${{ env.OUT }}
+            ${{ env.OUT }}.sha256
+
+  release:
+    name: Publicar release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Subir los .hmod al release ${{ github.ref_name }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.hmod dist/*.sha256 --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.hmod dist/*.sha256 --title "$GITHUB_REF_NAME" --generate-notes
+          fi

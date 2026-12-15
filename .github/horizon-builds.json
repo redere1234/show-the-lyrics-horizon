@@ -1,0 +1,12 @@
+{
+  "_comment": "Builds de Horizon para los que se compila el mod. El build en modo \"sdk\" debe ser el que fija Cargo.toml ([package.metadata.horizon] sdk). Para añadir otro Nightly, copia la entrada con \"mode\": \"checkout\" y un \"asset_suffix\" propio.",
+  "builds": [
+    {
+      "name": "nightly-2026-12-13",
+      "enabled": true,
+      "horizon_commit": "7ec3f5b46c2cd06bff377e8080bffef3e7edff19",
+      "mode": "sdk",
+      "asset_suffix": ""
+    }
+  ]
+}

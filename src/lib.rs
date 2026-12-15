@@ -11,8 +11,9 @@
 //! - `assets/musica/canciones/nombres.txt` (`<n>=Artista - Título`) names them.
 //! - `assets/musica/letras/<n>.lrc` holds a song's synced lyrics (`[mm:ss.xx]line`).
 //!
-//! Keys (Options > Controls, "Show the Lyrics Horizon"): M play/stop, N next, B previous,
-//! K show/hide lyrics, Y changes the playlist that plays.
+//! Keys (`KEYS`, rebindable in Options > Controls, "Show the Lyrics Horizon"): J menu,
+//! M play/stop, N next, B previous, K show/hide lyrics, comma/period this song's lyrics
+//! sooner/later, Y changes the playlist that plays, O photo.
 //!
 //! Playlists ("Mis listas", the menu's Listas tab): your own lists of songs, kept in
 //! `horizon-mod-data/musica/listas.txt` (see `playlists`). When one is in use, next, previous,
@@ -325,56 +326,6 @@ impl SongInfo {
     pub fn to_check(&self) -> bool {
         !self.instrumental() && !self.mine() && (self.kind == "ninguna" || (0..70).contains(&self.confidence))
     }
-    /// The colour of its confidence.
-    pub fn colour(&self) -> u32 {
-        if self.instrumental() {
-            0x6EB4FF
-        } else if self.kind == "ninguna" {
-            0xFF6E6E
-        } else if self.mine() || self.confidence >= 85 {
-            0x78E68C
-        } else if self.confidence >= 70 {
-            0xC8E678
-        } else if self.confidence >= 0 {
-            0xFFD25A
-        } else {
-            0xAAAAAA
-        }
-    }
-    /// A few words: "lrclib · 92%", "tuya", "instrumental".
-    pub fn short(&self) -> String {
-        if self.instrumental() {
-            return "instrumental".into();
-        }
-        if self.kind == "ninguna" {
-            return "sin letra".into();
-        }
-        if self.mine() {
-            return format!("{} · tuya", self.source);
-        }
-        if self.confidence >= 0 {
-            format!("{} · {}%", self.source, self.confidence)
-        } else {
-            self.source.clone()
-        }
-    }
-    pub fn verdict(&self) -> &'static str {
-        if self.instrumental() {
-            "instrumental"
-        } else if self.mine() {
-            "elegida por ti"
-        } else if self.kind == "ninguna" {
-            "sin letra"
-        } else if self.confidence >= 85 {
-            "identificada"
-        } else if self.confidence >= 70 {
-            "probable"
-        } else if self.confidence >= 0 {
-            "por revisar"
-        } else {
-            "sin datos"
-        }
-    }
 }
 
 /// A song the packs supply.
@@ -417,17 +368,6 @@ static LIBRARY: Mutex<Library> = Mutex::new(Library {
     info: BTreeMap::new(),
 });
 
-/// An Ogg Vorbis file's length in ms: the last page's granule position over the sample rate.
-pub fn ogg_duration_ms(b: &[u8]) -> Option<i64> {
-    let head = &b[..b.len().min(8192)];
-    let id = head.windows(7).position(|w| w == b"\x01vorbis")?;
-    let rate = u32::from_le_bytes(b.get(id + 12..id + 16)?.try_into().ok()?) as u64;
-    let from = b.len().saturating_sub(65536);
-    let last = from + b[from..].windows(4).rposition(|w| w == b"OggS")?;
-    let granule = u64::from_le_bytes(b.get(last + 6..last + 14)?.try_into().ok()?);
-    (rate > 0 && granule != u64::MAX).then(|| (granule * 1000 / rate) as i64)
-}
-
 /// `musica:12` (from `canciones/12.ogg`) is slot 12.
 fn slot_of(id: &Identifier) -> Option<u32> {
     if id.namespace() != ID {
@@ -451,29 +391,6 @@ pub fn parse_names(text: &str) -> BTreeMap<u32, String> {
             (!name.is_empty()).then(|| (n, name.to_string()))
         })
         .collect()
-}
-
-struct SongFiles;
-impl ClientReloadListener for SongFiles {
-    fn prepare(&self, cx: &ClientReloadContext) -> Result<Box<dyn ReloadApply>, ReloadResourceError> {
-        let mut slots: Vec<u32> = cx.list().filter_map(slot_of).collect();
-        slots.sort_unstable();
-        slots.dedup();
-        let mut durations = BTreeMap::new();
-        for id in cx.list() {
-            if let (Some(n), Some(bytes)) = (slot_of(id), cx.read(id)) {
-                if let Some(ms) = ogg_duration_ms(bytes) {
-                    durations.insert(n, ms);
-                }
-            }
-        }
-        Ok(<dyn ReloadApply>::new(move || {
-            let mut lib = lock(&LIBRARY);
-            lib.slots = slots;
-            lib.durations = durations;
-            lib.refresh_slots();
-        }))
-    }
 }
 
 struct NameFiles;
@@ -617,7 +534,7 @@ pub fn settings() -> Vec<SettingSpec> {
         SettingSpec::toggle("title_no_lyrics", k("title_no_lyrics"), true).tooltip(tip("title_no_lyrics")),
         SettingSpec::choice("lyrics_font", k("lyrics_font"), FONT_KEYS.iter().map(|s| k(&format!("font.{s}"))).collect::<Vec<_>>(), 0)
             .tooltip(tip("lyrics_font")),
-        SettingSpec::choice("lyrics_ttf", k("lyrics_ttf"), TTF_KEYS.iter().map(|s| k(&format!("ttf.{s}"))).collect::<Vec<_>>(), 0)
+        SettingSpec::choice("lyrics_ttf", k("lyrics_ttf"), TTF_KEYS.iter().map(|s| format!("musica.ttf.{s}")).collect::<Vec<_>>(), 0)
             .tooltip(tip("lyrics_ttf")),
         SettingSpec::toggle("banner", k("banner"), true).tooltip(tip("banner")),
         SettingSpec::range("lyrics_offset", k("lyrics_offset"), -2000.0, 2000.0, 50.0, 0.0)
@@ -672,7 +589,6 @@ pub const LAYOUT_NAMES: [&str; 7] = ["De frente", "A la izquierda", "A la derech
 const FACING_KEYS: [&str; 3] = ["you", "fixed", "angled"];
 pub const FACING_NAMES: [&str; 3] = ["Te miran", "Fijas como cartel", "De lado"];
 /// The menu's colours.
-pub const THEME_NAMES: [&str; 7] = ["Morado", "Océano", "Atardecer", "Bosque", "Carbón", "Caramelo", "Dorado"];
 
 const STYLE_KEYS: [&str; 34] = [
     "classic", "karaoke", "bounce", "wave", "neon", "cinema", "typewriter", "fire", "glitch", "rainbow", "outline", "giant",
@@ -743,8 +659,6 @@ struct Playing {
     pause_at: Option<u64>,
     /// Turned down while the pause menu shows in multiplayer (the game doesn't pause there).
     quiet: bool,
-    /// A style picked at random for this song.
-    style: Option<usize>,
     /// It started quiet and turns up once it plays (smooth change of song).
     fade_in: bool,
     /// The next song already started over its last seconds.
@@ -972,7 +886,8 @@ impl Player {
             return;
         }
         if self.lists.lists.is_empty() {
-            self.toast("Aún no tienes listas: créalas en el menú (J), pestaña Listas");
+            let menu = bound_key(host, "menu").map(|k| format!(" ({k})")).unwrap_or_default();
+            self.toast(&format!("Aún no tienes listas: créalas en el menú{menu}, pestaña Listas"));
             return;
         }
         let next = match self.lists.active {
@@ -1070,17 +985,11 @@ impl Player {
         let sound = host.play_local_sound(&play, 0);
         self.toast = None;
         let no_lyrics = song.lyrics.is_none();
-        let style = host.setting_bool("style_random").unwrap_or(false).then(|| {
-            let r = ((host.millis() as f32 * 0.001 + song.slot as f32) * 12.9898).sin() * 43758.547;
-            ((r - r.floor()) * STYLE_KEYS.len() as f32) as usize % STYLE_KEYS.len()
-        });
         let instrumental = song.instrumental();
-        let check = song.info.as_ref().is_some_and(|i| i.to_check() && song.lyrics.is_some());
-        self.now = Some(Playing { song, sound, style, fade_in: smooth, ..Default::default() });
+        self.now = Some(Playing { song, sound, fade_in: smooth, ..Default::default() });
         if no_lyrics && !instrumental && host.setting_bool("lyrics").unwrap_or(true) {
             self.toast("Esta canción no tiene letra: búscala en PREPARAR_CANCIONES.bat");
         }
-        let _ = check;
         if let Some(n) = self.note.take() {
             self.toast(&n);
         }
@@ -1113,8 +1022,27 @@ impl Player {
     /// "Previous": back to the start of the song first, the one before when just started.
     fn previous(&mut self, host: &dyn ClientHost) {
         let now = host.millis();
-        let restart = self.now.as_ref().is_some_and(|p| p.ms(now) > 3000);
-        self.step(host, if restart { 0 } else { -1 });
+        // The very song playing starts again, even one picked from outside the list in use.
+        if let Some(song) = self.now.as_ref().filter(|p| p.ms(now) > 3000).map(|p| p.song.clone()) {
+            self.play_song(host, song);
+            return;
+        }
+        self.step(host, -1);
+    }
+
+    /// What plays once `song` is over, as "repeat" says: the same one again (even a song picked
+    /// from outside the list in use), nothing after the last one, or the next one.
+    fn after_song(&mut self, host: &dyn ClientHost, song: Song) {
+        let last = !self.fresh && self.index + 1 >= self.order.len();
+        match host.setting_choice("repeat").unwrap_or(0) {
+            1 => self.play_song(host, song),
+            2 if last => {
+                // M starts the list again from its first song.
+                self.index = 0;
+                self.toast("Fin de la lista");
+            }
+            _ => self.step(host, 1),
+        }
     }
 
     /// Plays the song in `slot`, chosen from the menu.
@@ -1256,28 +1184,18 @@ impl Player {
                     && left.is_some_and(|l| l <= CROSSFADE_MS)
                 {
                     p.ending = true;
-                    let repeat = host.setting_choice("repeat").unwrap_or(0);
-                    let last = !self.fresh && self.index + 1 >= self.order.len();
+                    let song = p.song.clone();
                     self.release(host, 30);
-                    match repeat {
-                        1 => self.step(host, 0),
-                        2 if last => {}
-                        _ => self.step(host, 1),
-                    }
+                    self.after_song(host, song);
                 }
             }
             _ => {
                 // It ended on its own: next one, as "repeat" says.
-                let repeat = host.setting_choice("repeat").unwrap_or(0);
-                let last = !self.fresh && self.index + 1 >= self.order.len();
+                let song = p.song.clone();
                 self.now = None;
                 self.floating.clear();
                 self.placed = None;
-                match repeat {
-                    1 => self.step(host, 0),
-                    2 if last => {}
-                    _ => self.step(host, 1),
-                }
+                self.after_song(host, song);
             }
         }
     }
@@ -2079,50 +1997,6 @@ pub fn sung_span(lyrics: &Lyrics, i: usize) -> i64 {
     (gap * 92 / 100).min((chars * 85).max(800)).max(250)
 }
 
-/// Sparks and the screen flash were taken out of the menu (1.11); they stay off.
-const NO_EXTRAS: bool = false;
-
-/// Sparks thrown from `(cx, cy)` on every beat of the tempo, fading before the next.
-/// They need no memory: each beat's sparks come from its number.
-pub fn sparks(draw: &mut dyn DrawContext, look: &Look, cx: f32, cy: f32, spread: f32, scale: f32) {
-    if !look.music || look.bpm <= 0.0 || look.rhythm < 0.01 {
-        return;
-    }
-    let age = look.phase;
-    let strength = (0.4 + look.level).min(1.0) * look.rhythm.max(0.3);
-    let n = 10 + (look.level * 10.0) as usize;
-    for i in 0..n {
-        let (a, b) = noise(i * 7 + 3, look.count);
-        let (c, d) = noise(i * 13 + 5, look.count + 0.5);
-        let x0 = cx + a * spread * 0.5;
-        let vx = c * 40.0 * scale;
-        let vy = -(20.0 + (d + 1.0) * 30.0) * scale;
-        let t = age * 1.2;
-        let x = x0 + vx * t;
-        let y = cy + b * 6.0 * scale + vy * t + 45.0 * scale * t * t;
-        let alpha = (1.0 - age).powi(2) * strength;
-        if alpha < 0.03 {
-            continue;
-        }
-        let sz = (1.0 + (1.0 - age) * 1.5) * scale.max(1.0) * 0.6;
-        let rgb = mix(hsv(look.t * 0.2 + i as f32 * 0.09), 0xFFFFFF, 0.35);
-        draw.fill([x - sz / 2.0, y - sz / 2.0, sz, sz], argb(rgb, alpha));
-    }
-}
-
-/// A coloured glow at the screen's edges on each beat.
-pub fn edge_flash(draw: &mut dyn DrawContext, look: &Look, w: f32, h: f32) {
-    let b = if look.bpm > 0.0 { look.tempo } else { look.kick };
-    let a = b * 0.45 * look.rhythm.max(0.3);
-    if a < 0.02 {
-        return;
-    }
-    let rgb = hsv(look.t * 0.15);
-    let e = 28.0;
-    draw.fill_gradient([0.0, 0.0, w, e], argb(rgb, a), argb(rgb, 0.0));
-    draw.fill_gradient([0.0, h - e, w, e], argb(rgb, 0.0), argb(rgb, a));
-}
-
 /// Draws one lyric line centred at `(cx, cy)`, `scale` big, wrapped at `max` GUI pixels.
 /// `elapsed` is ms since the line began (None draws it fully sung), `sung` how long its words take.
 #[allow(clippy::too_many_arguments)]
@@ -2665,7 +2539,9 @@ impl Musica {
 
         if let Some((text, left)) = &player.toast {
             let a = (*left as f32 / 15.0).min(1.0);
-            scaled_text(draw, text, w / 2.0, h * 0.30, 1.0, argb(0xFFFF55, a), true);
+            // A long message shrinks to fit a narrow screen instead of running off its sides.
+            let fit = ((w - 8.0) / draw.text_width(text).max(1.0)).clamp(0.5, 1.0);
+            scaled_text(draw, text, w / 2.0, h * 0.30, fit, argb(0xFFFF55, a), true);
         }
         let Some(p) = &player.now else { return };
         let now = host.millis();
@@ -2675,20 +2551,13 @@ impl Musica {
         let duration = p.song.duration;
         let name = p.song.name.clone();
         let energy = p.song.energy.clone();
-        let style_pick = p.style;
         let beat = energy.as_ref().map(|r| r.beat(raw));
         let ttf_pick = ttf_setting(host);
         // A real font has no fancy Unicode letters: the letter style is left plain with it.
         let font = if ttf_pick > 0 { 0 } else { (host.setting_choice("lyrics_font").unwrap_or(0) as usize).min(FONT_KEYS.len() - 1) };
-        let make_look = |host: &dyn ClientHost| {
-            let mut l = match beat {
-                Some(b) => Look::from(host).with_beat(b),
-                None => Look::from(host),
-            };
-            if let Some(st) = style_pick {
-                l.style = st;
-            }
-            l
+        let make_look = |host: &dyn ClientHost| match beat {
+            Some(b) => Look::from(host).with_beat(b),
+            None => Look::from(host),
         };
 
         // Now playing: a small box in a top corner, with a progress bar (and little bars only
@@ -2720,6 +2589,8 @@ impl Musica {
                 }
             }
             let x = if right { w - tw - 2.0 } else { 2.0 };
+            // A long song name is cut with "…" so it stays inside the box.
+            let title = menu::fit_parts(&|t: &str| draw.text_width(t), "", &title, "", tw - 8.0);
             if !hidden {
                 draw.fill_gradient([x, 2.0, tw, 28.0], 0xC0201030, 0xC0100818);
                 draw.fill([x, 2.0, 2.0, 28.0], 0xFFB36BFF);
@@ -2757,7 +2628,6 @@ impl Musica {
         }
 
         // A banner with the song's name when it starts, and how sure we are it's the right song.
-        let info = p.song.info.clone();
         if host.setting_bool("banner").unwrap_or(true) && !waiting && raw < 4200 {
             let a = (raw as f32 / 400.0).min(1.0).min(((4200 - raw) as f32 / 700.0).clamp(0.0, 1.0));
             set_bold(font == 1);
@@ -2769,55 +2639,6 @@ impl Musica {
             set_ttf(0);
             set_bold(false);
         }
-        if host.setting_bool("diagnostic").unwrap_or(false) {
-            let slot = p.song.slot;
-            let lyr = p.song.lyrics.as_ref();
-            let off = player.offset_of(host, slot);
-            let ms = raw + off;
-            let cur = lyr.and_then(|l| l.current(ms));
-            let state = match p.sound.and_then(|s| s.state(host)) {
-                Some(SoundState::Playing) => "sonando",
-                Some(SoundState::Waiting) => "esperando",
-                Some(SoundState::Stopped) => "parado",
-                _ => "?",
-            };
-            let real_words = lyr.is_some_and(|l| l.lines.iter().any(|x| !x.words.is_empty()));
-            let mut rows = vec![
-                format!("Canción {slot} · {}", clock(raw)),
-                match &info {
-                    Some(i) => format!("Fuente: {}", if i.source.is_empty() { "?" } else { &i.source }),
-                    None => "Fuente: -".into(),
-                },
-                format!("Tipo: {} · palabras: {}", info.as_ref().map(|i| i.kind.as_str()).filter(|k| !k.is_empty()).unwrap_or("?"), if real_words { "con tiempos reales" } else if lyr.is_some() { "estimadas por sílabas y ritmo" } else { "-" }),
-                format!(
-                    "Línea {}/{} · desfase {:+} ms (general {:+}, canción {:+}, archivo {:+})",
-                    cur.map(|c| c + 1).unwrap_or(0),
-                    lyr.map(|l| l.lines.len()).unwrap_or(0),
-                    off + lyr.map(|l| l.offset).unwrap_or(0),
-                    host.setting_f64("lyrics_offset").unwrap_or(0.0) as i64,
-                    player.song_offset.get(&slot).copied().unwrap_or(0),
-                    lyr.map(|l| l.offset).unwrap_or(0)
-                ),
-                format!("Sonido: {state} · pausa: {} · juego pausado: {}", if paused { "sí" } else { "no" }, if host.is_paused() { "sí" } else { "no" }),
-            ];
-            if let Some(i) = info.as_ref().filter(|i| !i.identified.is_empty()) {
-                rows.push(format!("Identificada: {}", i.identified));
-            }
-            if info.as_ref().is_some_and(|i| i.locked) {
-                rows.push("Bloqueada: no se vuelve a descargar".into());
-            }
-            let y0 = if host.setting_bool("widget").unwrap_or(true) { 34.0 } else { 4.0 };
-            let bw = rows.iter().map(|r| tw(draw, r)).fold(0.0f32, f32::max) * 0.75 + 8.0;
-            draw.fill([2.0, y0, bw, rows.len() as f32 * 8.0 + 4.0], 0xB0000000);
-            for (k, r) in rows.iter().enumerate() {
-                paint(draw, r, 6.0, y0 + 2.0 + k as f32 * 8.0, 0.75, if k == 1 { argb(info.as_ref().map(|i| i.colour()).unwrap_or(0xAAAAAA), 1.0) } else { 0xFFDDDDDD }, false);
-            }
-        }
-
-        if NO_EXTRAS && !waiting && !paused {
-            edge_flash(draw, &make_look(host), w, h);
-        }
-
         if !host.setting_bool("lyrics").unwrap_or(true) || waiting {
             player.floating.clear();
             player.placed = None;
@@ -2899,10 +2720,6 @@ impl Musica {
             // A second voice: another hue so you can tell who sings.
             render_line(draw, &l.text, w / 2.0, y + hh / 2.0 + rise, scale, 1.0, &look, n as f32 * 0.33, Some(ms - l.at), sung_span(&lyrics, k), w * 0.9, &timing);
             y += hh + gap;
-        }
-        if NO_EXTRAS {
-            let spread = (tw(draw, &line.text) * scale).min(w * 0.9);
-            sparks(draw, &look, w / 2.0, centre, spread, scale.min(2.0));
         }
         if context {
             if let Some(next) = lyrics.lines.get(g1 + 1).filter(|l| !l.text.trim().is_empty()) {
@@ -3230,7 +3047,7 @@ mod menu {
     /// The little "+" button at the end of each song row on the playlists tab.
     const ADD_W: f32 = 16.0;
 
-    /// The menu's colours (THEME_NAMES): border, background top and bottom, header top and
+    /// The menu's colours: border, background top and bottom, header top and
     /// bottom, accent, title text, soft text.
     #[derive(Clone, Copy)]
     struct Theme {
@@ -3244,18 +3061,10 @@ mod menu {
         soft: u32,
         back: u32,
     }
-    const THEMES: [Theme; 7] = [
-        Theme { border: 0xFF5A3A86, top: 0xE81A1029, bottom: 0xE80C0814, head_top: 0xFF5B3490, head_bottom: 0xFF2E1A4A, accent: 0xFFB36BFF, title: 0xFFFFE9A8, soft: 0xFFBBAADD, back: 0x140A28 },
-        Theme { border: 0xFF2A5F8F, top: 0xE80B1C2E, bottom: 0xE8050C16, head_top: 0xFF1F6FA8, head_bottom: 0xFF0F3556, accent: 0xFF4FD2FF, title: 0xFFD8F6FF, soft: 0xFF9CC4DD, back: 0x061A2C },
-        Theme { border: 0xFF8F4A2A, top: 0xE82A1410, bottom: 0xE8140808, head_top: 0xFFC2562F, head_bottom: 0xFF6A2A1A, accent: 0xFFFFA04A, title: 0xFFFFF0C8, soft: 0xFFE8B9A0, back: 0x2A1008 },
-        Theme { border: 0xFF3D7A3A, top: 0xE8102214, bottom: 0xE8060E08, head_top: 0xFF3E8E3A, head_bottom: 0xFF1D4A1C, accent: 0xFF7CFF6B, title: 0xFFE8FFD8, soft: 0xFFA9D6A0, back: 0x0A1E0C },
-        Theme { border: 0xFF555555, top: 0xF01A1A1A, bottom: 0xF00A0A0A, head_top: 0xFF3A3A3A, head_bottom: 0xFF222222, accent: 0xFFE6E6E6, title: 0xFFFFFFFF, soft: 0xFFB0B0B0, back: 0x101010 },
-        Theme { border: 0xFFB0508A, top: 0xE82A1024, bottom: 0xE8140812, head_top: 0xFFE0609E, head_bottom: 0xFF7A2E62, accent: 0xFFFF8AD8, title: 0xFFFFE6F6, soft: 0xFFF0B6DA, back: 0x2A0C22 },
-        Theme { border: 0xFF8F7A2A, top: 0xE8231C0A, bottom: 0xE8100C04, head_top: 0xFFB8922E, head_bottom: 0xFF5E4914, accent: 0xFFFFD24A, title: 0xFFFFF6D0, soft: 0xFFE0CE96, back: 0x221A06 },
-    ];
-    static THEME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// The menu's colours (purple).
+    const THEME: Theme = Theme { border: 0xFF5A3A86, top: 0xE81A1029, bottom: 0xE80C0814, head_top: 0xFF5B3490, head_bottom: 0xFF2E1A4A, accent: 0xFFB36BFF, title: 0xFFFFE9A8, soft: 0xFFBBAADD, back: 0x140A28 };
     fn theme() -> Theme {
-        THEMES[THEME.load(std::sync::atomic::Ordering::Relaxed).min(THEMES.len() - 1)]
+        THEME
     }
     const VIS_NAMES: [&str; 3] = ["No", "Arriba", "Abajo"];
 
@@ -3298,6 +3107,10 @@ mod menu {
         name_rect: [f32; 4],
         /// Each shown button's whole label, when what fits on it is shorter (for its tooltip).
         full_labels: Vec<([f32; 4], String)>,
+        /// The keys as the player has them bound (read once each time the menu opens).
+        keys: Option<Vec<(String, &'static str)>>,
+        /// Which slot each song of the list being edited is now (worked out once a frame).
+        resolved: Vec<Option<u32>>,
     }
 
     /// Each song's slot and name, for finding a list's songs.
@@ -3463,6 +3276,7 @@ mod menu {
             self.size = [0.0, 0.0];
             self.scroll = 0;
             self.close = false;
+            self.keys = None;
         }
 
         pub fn scroll_by(&mut self, by: i64) {
@@ -3695,6 +3509,8 @@ mod menu {
                     let hay = fold(&hay);
                     words.iter().all(|w| match *w {
                         "♪" => s.instrumental(),
+                        // "?": the songs to look at in PREPARAR_CANCIONES (no lyrics, or unsure ones).
+                        "?" => !s.instrumental() && (s.lyrics.is_none() || s.info.as_ref().is_some_and(|i| i.to_check())),
                         w => hay.contains(w) || s.slot.to_string() == w,
                     })
                 })
@@ -3800,7 +3616,7 @@ mod menu {
                     let list = player.lists.lists.get(self.sel)?;
                     let pos = self.pl_scroll + r;
                     let e = list.songs.get(pos)?;
-                    let found = playlists::resolve(list, &library(all)).get(pos).copied().flatten();
+                    let found = self.resolved.get(pos).copied().flatten();
                     match found.and_then(|s| all.iter().find(|x| x.slot == s)) {
                         Some(song) => {
                             let here = playing == Some(song.slot) && player.lists.active == Some(self.sel);
@@ -3849,6 +3665,10 @@ mod menu {
                 self.sel = nlists.saturating_sub(1);
             }
             self.pl_len = player.lists.lists.get(self.sel).map_or(0, |l| l.songs.len());
+            self.resolved = match player.lists.lists.get(self.sel) {
+                Some(l) if self.tab == LISTS => playlists::resolve(l, &library(&all)),
+                _ => Vec::new(),
+            };
             self.pl_scroll_by(0);
             let adding = self.adding(player);
             if let Some(f) = self.name_field.and_then(|id| self.widgets.text_field_mut(id)) {
@@ -3901,6 +3721,8 @@ mod menu {
 
             let [w, h] = size;
             let th = theme();
+            // The world behind the menu blurs (by the player's menu blur option), as game menus do.
+            draw.blur_behind();
             draw.fill_gradient([0.0, 0.0, w, h], argb(th.back, 0.66), 0xC8000000);
             let t = (host.millis() % 100_000) as f32 / 1000.0;
             // Music notes drifting up behind the panels, brighter on the beat.
@@ -3928,13 +3750,31 @@ mod menu {
             draw.text(title, [w / 2.0 - tw / 2.0, ty], argb(mix(hsv(t / 6.0), th.title & 0xFFFFFF, 0.35), 1.0), true);
             // The keys, as little chips under the panels.
             let [_, ly0, _, lh0] = self.left;
-            let keys = [("M", "play"), ("N", "siguiente"), ("B", "anterior"), ("K", "letra"), (",", "antes"), (".", "después"), ("Y", "lista"), ("J", "menú")];
-            let total: f32 = keys.iter().map(|(k, x)| draw.text_width(k) + 6.0 + draw.text_width(x) + 4.0 + 6.0).sum();
-            if total < w - 8.0 {
-                let mut kx = w / 2.0 - total / 2.0;
-                for (k, x) in keys {
-                    kx += chip(draw, kx, ly0 + lh0 + 3.0, k, x);
-                }
+            // As the player has them bound in Controls; an unbound key has no chip, and when they
+            // don't all fit the last ones are left out.
+            let keys = self.keys.get_or_insert_with(|| {
+                let bound = host.all_keybinds();
+                let what = [("play", "play"), ("next", "siguiente"), ("previous", "anterior"), ("lyrics", "letra"), ("sooner", "antes"), ("later", "después"), ("playlist", "lista"), ("photo", "foto"), ("menu", "menú")];
+                what.iter()
+                    .filter_map(|&(id, x)| {
+                        let default = KEYS.iter().find(|(k, _)| *k == id).map(|(_, d)| *d).unwrap_or("");
+                        let label = match bound.iter().find(|k| k.owner == ID && k.id == id) {
+                            Some(k) => key_label(&k.key, k.modifiers),
+                            None => key_label(default, 0),
+                        };
+                        label.map(|l| (l, x))
+                    })
+                    .collect()
+            });
+            let mut keys: Vec<(String, &str)> = keys.clone();
+            let chip_w = |draw: &dyn DrawContext, (k, x): &(String, &str)| draw.text_width(k) + 6.0 + draw.text_width(x) + 4.0 + 6.0;
+            while !keys.is_empty() && keys.iter().map(|c| chip_w(draw, c)).sum::<f32>() >= w - 8.0 {
+                keys.pop();
+            }
+            let total: f32 = keys.iter().map(|c| chip_w(draw, c)).sum();
+            let mut kx = w / 2.0 - total / 2.0;
+            for (k, x) in &keys {
+                kx += chip(draw, kx, ly0 + lh0 + 3.0, k, x);
             }
             let with_lyrics = all.iter().filter(|s| s.lyrics.is_some()).count();
             let left_title = format!("Canciones ({})", all.len());
@@ -4174,9 +4014,6 @@ mod menu {
                 let _ = draw.push_clip([px, py, pw, ph]);
                 let cy = py + 6.0 + ph / 2.0;
                 render_line(draw, sample, px + pw / 2.0, cy, scale, 1.0, &look, 0.0, Some(e - 300), 2200, pw * 0.95, &[]);
-                if NO_EXTRAS {
-                    sparks(draw, &look, px + pw / 2.0, cy, pw * 0.7, scale.min(1.5));
-                }
                 let _ = draw.pop_clip();
                 set_ttf(0);
                 if look.bpm > 0.0 {
@@ -4509,6 +4346,83 @@ mod menu {
 
 // ---------------------------------------------------------------- hooks
 
+/// The mod's keys (rebindable in Options > Controls) and their default keys.
+pub const KEYS: [(&str, &str); 9] = [
+    ("play", "key.keyboard.m"),
+    ("next", "key.keyboard.n"),
+    ("previous", "key.keyboard.b"),
+    ("lyrics", "key.keyboard.k"),
+    ("menu", "key.keyboard.j"),
+    ("sooner", "key.keyboard.comma"),
+    ("later", "key.keyboard.period"),
+    ("photo", "key.keyboard.o"),
+    ("playlist", "key.keyboard.y"),
+];
+
+/// How a key name (`key.keyboard.m`, `key.keyboard.comma`, `key.mouse.4`) reads on a chip or
+/// in a message: `M`, `,`, `Ratón 4`; None when the key is unbound. Shift, Ctrl and Alt
+/// (`modifiers` 1, 2, 4) go in front.
+pub fn key_label(name: &str, modifiers: u32) -> Option<String> {
+    let base = if let Some(k) = name.strip_prefix("key.keyboard.") {
+        match k {
+            "unknown" | "" => return None,
+            "comma" => ",".to_string(),
+            "period" => ".".to_string(),
+            "minus" => "-".to_string(),
+            "equal" => "=".to_string(),
+            "slash" => "/".to_string(),
+            "semicolon" => ";".to_string(),
+            "apostrophe" => "'".to_string(),
+            "grave.accent" => "`".to_string(),
+            "left.bracket" => "[".to_string(),
+            "right.bracket" => "]".to_string(),
+            "backslash" => "\\".to_string(),
+            "space" => "Espacio".to_string(),
+            "tab" => "Tab".to_string(),
+            "enter" => "Intro".to_string(),
+            "backspace" => "Retroceso".to_string(),
+            "delete" => "Supr".to_string(),
+            "insert" => "Insert".to_string(),
+            "home" => "Inicio".to_string(),
+            "end" => "Fin".to_string(),
+            "page.up" => "RePág".to_string(),
+            "page.down" => "AvPág".to_string(),
+            "up" => "↑".to_string(),
+            "down" => "↓".to_string(),
+            "left" => "←".to_string(),
+            "right" => "→".to_string(),
+            k => match k.strip_prefix("keypad.") {
+                Some(n) => format!("Num {}", n.to_uppercase()),
+                None => k.replace('.', " ").to_uppercase(),
+            },
+        }
+    } else if let Some(m) = name.strip_prefix("key.mouse.") {
+        match m {
+            "left" => "Clic izq.".to_string(),
+            "right" => "Clic der.".to_string(),
+            "middle" => "Clic central".to_string(),
+            m => format!("Ratón {m}"),
+        }
+    } else {
+        return None;
+    };
+    let mut out = String::new();
+    for (bit, name) in [(2, "Ctrl+"), (1, "Mayús+"), (4, "Alt+")] {
+        if modifiers & bit != 0 {
+            out.push_str(name);
+        }
+    }
+    out.push_str(&base);
+    Some(out)
+}
+
+/// The key the player has for the mod's key `id` now, as it reads (`J` by default for the menu).
+pub fn bound_key(host: &dyn ClientHost, id: &str) -> Option<String> {
+    let all = host.all_keybinds();
+    let k = all.iter().find(|k| k.owner == ID && k.id == id)?;
+    key_label(&k.key, k.modifiers)
+}
+
 fn key(id: &str, default: &str) -> KeyRegistration {
     let mut k = KeyRegistration::new(id, default);
     k.label = format!("musica.key.{id}");
@@ -4522,15 +4436,9 @@ impl Hooks for Musica {
         for s in settings() {
             let _ = r.register_setting(s);
         }
-        r.register_key_mapping(key("play", "key.keyboard.m"));
-        r.register_key_mapping(key("next", "key.keyboard.n"));
-        r.register_key_mapping(key("previous", "key.keyboard.b"));
-        r.register_key_mapping(key("lyrics", "key.keyboard.k"));
-        r.register_key_mapping(key("menu", "key.keyboard.j"));
-        r.register_key_mapping(key("sooner", "key.keyboard.comma"));
-        r.register_key_mapping(key("later", "key.keyboard.period"));
-        r.register_key_mapping(key("photo", "key.keyboard.o"));
-        r.register_key_mapping(key("playlist", "key.keyboard.y"));
+        for (id, default) in KEYS {
+            r.register_key_mapping(key(id, default));
+        }
     }
 
     fn add_client_reload_listeners(&self, _: &dyn ClientHost, event: &mut AddClientReloadListenersEvent<'_>) {
@@ -4729,6 +4637,61 @@ mod tests {
         assert_eq!(l.lines.iter().map(|x| x.at).collect::<Vec<_>>(), vec![1000, 4700, 9500]);
         assert_eq!(l.current(0), None);
         assert_eq!(l.current(5000), Some(1));
+    }
+
+    #[test]
+    fn lrc_tolerates_windows_files_and_odd_tags() {
+        let l = parse_lrc("\u{feff}[ti:Canción: remix]\r\n[length: 03:25]\r\n[offset:+250]\r\n[00:02.00]uno\r\n[xx:yy]nada\r\n[00:04.000]\r\nsin tiempo\r\n");
+        assert_eq!(l.title.as_deref(), Some("Canción: remix"));
+        assert_eq!(l.offset, 250);
+        assert_eq!(l.lines.iter().map(|x| (x.at, x.text.as_str())).collect::<Vec<_>>(), vec![(1750, "uno"), (3750, "")]);
+        assert_eq!(parse_lrc("").lines.len(), 0);
+        assert_eq!(parse_lrc("[ti:Solo título]").title.as_deref(), Some("Solo título"));
+    }
+
+    #[test]
+    fn every_translation_is_used_and_every_label_translated() {
+        fn keys(json: &str) -> std::collections::BTreeSet<String> {
+            json.lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\":").map(|(k, _)| k.to_string())).collect()
+        }
+        let mut used = std::collections::BTreeSet::new();
+        used.insert("musica.key.category".to_string());
+        for (id, _) in KEYS {
+            used.insert(format!("musica.key.{id}"));
+        }
+        for s in settings() {
+            used.insert(s.label.clone());
+            used.extend(s.tooltip.clone());
+            if let SettingKind::Choice { options, .. } = &s.kind {
+                used.extend(options.iter().cloned());
+            }
+        }
+        for (name, json) in [
+            ("en_us", include_str!("../assets/musica/lang/en_us.json")),
+            ("es_es", include_str!("../assets/musica/lang/es_es.json")),
+            ("es_mx", include_str!("../assets/musica/lang/es_mx.json")),
+        ] {
+            let have = keys(json);
+            let missing: Vec<_> = used.difference(&have).collect();
+            let unused: Vec<_> = have.difference(&used).collect();
+            assert!(missing.is_empty(), "{name} lacks {missing:?}");
+            assert!(unused.is_empty(), "{name} has unused {unused:?}");
+        }
+    }
+
+    #[test]
+    fn key_names_read_well() {
+        assert_eq!(key_label("key.keyboard.j", 0).as_deref(), Some("J"));
+        assert_eq!(key_label("key.keyboard.comma", 0).as_deref(), Some(","));
+        assert_eq!(key_label("key.keyboard.period", 0).as_deref(), Some("."));
+        assert_eq!(key_label("key.keyboard.keypad.5", 0).as_deref(), Some("Num 5"));
+        assert_eq!(key_label("key.keyboard.f6", 3).as_deref(), Some("Ctrl+Mayús+F6"));
+        assert_eq!(key_label("key.mouse.4", 0).as_deref(), Some("Ratón 4"));
+        assert_eq!(key_label("key.keyboard.unknown", 0), None);
+        assert_eq!(key_label("nada", 0), None);
+        for (_, default) in KEYS {
+            assert!(key_label(default, 0).is_some_and(|k| k.chars().count() == 1), "{default}");
+        }
     }
 
     #[test]

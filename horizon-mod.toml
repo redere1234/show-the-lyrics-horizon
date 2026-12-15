@@ -1,12 +1,11 @@
 id = "musica"
 name = "Show the Lyrics Horizon"
-version = "1.14.4"
-description = "Escucha tus propias canciones dentro de Minecraft con la letra flotando al ritmo. J abre el menú, M reproduce, N siguiente, B anterior, K letras, coma y punto ajustan la letra de la canción, O saca una foto. Listas propias: en el menú (J), pestaña Listas, crea tus listas, añade canciones con + y ordénalas; Y cambia la lista que suena. Las canciones van en el paquete de recursos Mi Música."
+version = "1.15.0"
+description = "Escucha tus propias canciones dentro de Minecraft con la letra flotando al ritmo. J abre el menú, M reproduce, N siguiente, B anterior, K letras, coma y punto ajustan la letra de la canción, O saca una foto. Listas propias: en el menú (J), pestaña Listas, crea tus listas, añade canciones con + y ordénalas; Y cambia la lista que suena. Las canciones van en el paquete de recursos Mi Música. Todas las teclas se cambian en Opciones > Controles."
 authors = ["Dinorap4009", "Hark"]
+license = "MIT"
+homepage = "https://github.com/redere1234/show-the-lyrics-horizon"
+issues = "https://github.com/redere1234/show-the-lyrics-horizon/issues"
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
-
-[wasm]
-sha512 = "acf93287e5120fc69025db1750b1b3adf1b9296642a94df9731e6e22c3819e3b623a59ef2497cb77b6f4dd6be5b9f632ca48eb1a9c679aa7124fb21e51535c72"
-toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

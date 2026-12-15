@@ -209,12 +209,21 @@ impl Playlists {
 /// name), or None when it is gone. Same slot and name first, then the same name anywhere (the
 /// pack was renumbered), then the same slot (the song was renamed). A slot is used once.
 pub fn resolve(list: &Playlist, library: &[(u32, String)]) -> Vec<Option<u32>> {
-    let mut used: Vec<u32> = Vec::new();
+    use std::collections::{HashMap, HashSet};
+    let key = |n: &str| n.trim().to_lowercase();
+    // The pack's name for each slot, and each entry's name with the slots it was added from:
+    // worked out once, so a list of hundreds of songs is resolved in a blink every frame.
+    let lib_keys: Vec<(u32, String)> = library.iter().map(|(s, n)| (*s, key(n))).collect();
+    let lib_name: HashMap<u32, String> = lib_keys.iter().cloned().collect();
+    let mut entry_slots: HashMap<String, Vec<u32>> = HashMap::new();
+    for e in &list.songs {
+        entry_slots.entry(key(&e.name)).or_default().push(e.slot);
+    }
+    let mut used: HashSet<u32> = HashSet::new();
     let mut out = vec![None; list.songs.len()];
     // Exact matches first, so a renamed song can't steal another entry's slot.
     for (k, e) in list.songs.iter().enumerate() {
-        if library.iter().any(|(s, n)| *s == e.slot && same_name(n, &e.name)) && !used.contains(&e.slot) {
-            used.push(e.slot);
+        if lib_name.get(&e.slot) == Some(&key(&e.name)) && used.insert(e.slot) {
             out[k] = Some(e.slot);
         }
     }
@@ -222,13 +231,18 @@ pub fn resolve(list: &Playlist, library: &[(u32, String)]) -> Vec<Option<u32>> {
         if out[k].is_some() {
             continue;
         }
-        let by_name = library.iter().find(|(s, n)| same_name(n, &e.name) && !used.contains(s)).map(|(s, _)| *s);
+        let name = key(&e.name);
+        let by_name = lib_keys.iter().find(|(s, n)| *n == name && !used.contains(s)).map(|(s, _)| *s);
         let by_slot = || {
-            let named_elsewhere = list.songs.iter().any(|o| o.slot != e.slot && library.iter().any(|(s, n)| *s == e.slot && same_name(n, &o.name)));
-            (!named_elsewhere && library.iter().any(|(s, _)| *s == e.slot) && !used.contains(&e.slot)).then_some(e.slot)
+            // The pack's song in this slot is another entry's (it was renumbered): not this one.
+            let named_elsewhere = lib_name
+                .get(&e.slot)
+                .and_then(|n| entry_slots.get(n))
+                .is_some_and(|slots| slots.iter().any(|&s| s != e.slot));
+            (!named_elsewhere && lib_name.contains_key(&e.slot) && !used.contains(&e.slot)).then_some(e.slot)
         };
         if let Some(s) = by_name.or_else(by_slot) {
-            used.push(s);
+            used.insert(s);
             out[k] = Some(s);
         }
     }
@@ -351,6 +365,20 @@ mod tests {
         let two = Playlist { name: "B".into(), songs: list.songs[..2].to_vec() };
         assert_eq!(resolve(&two, &swapped), vec![Some(2), Some(7)]);
         assert_eq!(pool(&two, &[]), (vec![], 2));
+    }
+
+    #[test]
+    fn resolve_keeps_up_with_a_full_list() {
+        let songs: Vec<Entry> = (1..=MAX_SONGS as u32).map(|i| Entry { slot: i, name: format!("Canción {i}") }).collect();
+        let list = Playlist { name: "Grande".into(), songs };
+        // Every song moved one slot along, and half of them are gone.
+        let library: Vec<(u32, String)> = (1..=MAX_SONGS as u32 / 2).map(|i| (i + 1, format!("canción {i}"))).collect();
+        let t = std::time::Instant::now();
+        let r = resolve(&list, &library);
+        assert!(t.elapsed().as_millis() < 500, "resolve took {:?}", t.elapsed());
+        assert_eq!(r[0], Some(2));
+        assert_eq!(r[MAX_SONGS / 2 - 1], Some(MAX_SONGS as u32 / 2 + 1));
+        assert_eq!(r.iter().flatten().count(), MAX_SONGS / 2);
     }
 
     #[test]

@@ -2,3 +2,8 @@
 /.horizon/
 *.rs.bk
 .DS_Store
+/out/
+*.hmod
+# Written by `cargo horizon-mod build`; CI builds the mod from source.
+/mod.wasm
+/uses.json
