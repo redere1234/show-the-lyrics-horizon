@@ -15,13 +15,13 @@
 const base = '/__TOKEN__/';
 const status = document.getElementById('status'), lyricStatus = document.getElementById('lyricsStatus');
 const artist = document.getElementById('artist'), track = document.getElementById('track'), results = document.getElementById('results');
-let player, ready=false, current=null, lrc='', matches=[], playerError='', busy=false, videoTitle='', playerVisible=true, lastSent=null, lastSentAt=0;
+let alt=null, altList=[], altTrying=false, player, ready=false, current=null, lrc='', matches=[], playerError='', busy=false, videoTitle='', playerVisible=true, lastSent=null, lastSentAt=0;
 const request = async (route, body) => {
   const response = await fetch(base+route, body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {});
   const payload = await response.json(); if (!response.ok) throw Error(payload.error || response.status); return payload;
 };
 function onYouTubeIframeAPIReady(){
-  player = new YT.Player('player',{width:'640',height:'360',playerVars:{origin:location.origin,playsinline:1},events:{
+  player = new YT.Player('player',{width:'640',height:'360',playerVars:{origin:location.origin,playsinline:1,rel:0},events:{
     onReady:()=>{
       ready=true;
       if ('IntersectionObserver' in window) {
@@ -30,9 +30,29 @@ function onYouTubeIframeAPIReady(){
           if (!playerVisible) pause();
         }, {threshold:[0,0.5,1]}).observe(player.getIframe());
       }
-    },onError:e=>{playerError='Error de YouTube '+e.data+' (puede que el video no permita insertarse)';status.textContent=playerError;},
+    },onError:e=>onPlayerError(e.data),
     onStateChange:e=>{if(!current && [1,3].includes(e.data)) player.stopVideo(); else if((document.hidden || !playerVisible) && e.data===1) player.pauseVideo();}
   }});
+}
+// 1.26.1: the owner of many official music videos forbids playing them outside YouTube
+// (errors 101/150). Try other uploads of the same song until one plays here.
+async function onPlayerError(code){
+  if(!current) return;
+  if([101,150].includes(code)){
+    const key=current.key;
+    if(!altTrying){
+      altTrying=true;
+      status.textContent='Este video no se deja reproducir fuera de YouTube. Buscando otra versión…';
+      const base=(track.value?[artist.value,track.value].filter(Boolean).join(' '):videoTitle)||'';
+      try{ altList=base?await request('alternatives',{key,query:base+' lyrics'}):[]; }catch{ altList=[]; }
+      if(key!==current?.key) return;
+    }
+    const next=altList.shift();
+    if(next){ alt=next; playerError=''; player.cueVideoById(next); status.textContent='Probando otra versión… pulsa Play.'; return; }
+    altTrying=false;
+  }
+  playerError=code===153?'Error de YouTube 153: abre el companion con Start-Companion.cmd (no como archivo).':'Error de YouTube '+code+': ninguna versión se deja reproducir aquí. Prueba otro enlace.';
+  status.textContent=playerError;
 }
 function pause(){if(ready) player.pauseVideo();}
 document.addEventListener('visibilitychange',()=>{if(document.hidden) pause();});
@@ -43,7 +63,7 @@ setInterval(async()=>{
     const incoming=await request('request');
     if(!incoming){if(current || [1,3].includes(player.getPlayerState())) player.stopVideo(); current=null;lastSent=null;status.textContent='Esperando a Minecraft (J).';return;}
     if(current?.key!==incoming.key){
-      current=incoming;lastSent=null;lrc='';matches=[];playerError='';artist.value='';track.value='';results.replaceChildren(new Option('Elige la letra que coincide',''));lyricStatus.textContent='Buscando la letra…';
+      current=incoming;alt=null;altList=[];altTrying=false;lastSent=null;lrc='';matches=[];playerError='';artist.value='';track.value='';results.replaceChildren(new Option('Elige la letra que coincide',''));lyricStatus.textContent='Buscando la letra…';
             player.cueVideoById(current.video);status.textContent='Pulsa Play en el reproductor de YouTube.';
       videoTitle='';document.getElementById('metadata').textContent='';
       const key=current.key;
@@ -56,7 +76,7 @@ setInterval(async()=>{
     if ([1,3].includes(playerState)) {
       const reported=player.getVideoUrl();
       const actual=reported ? new URL(reported).searchParams.get('v') : null;
-      if (actual && actual !== current.video) {
+      if (actual && actual !== (alt||current.video)) {
         player.stopVideo();lrc='';playerError='Cambiaste de video en YouTube. Envía su enlace desde Minecraft (J).';
       }
     }

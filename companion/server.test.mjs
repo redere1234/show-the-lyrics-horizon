@@ -16,7 +16,7 @@ test('staged link, browser origin, session and playback state', async () => {
       let text = '';
       child.stdout.on('data', chunk => {
         text += chunk;
-        const match = text.match(/http:\/\/127\.0\.0\.1:[0-9]+\/[a-f0-9]+/);
+        const match = text.match(/http:\/\/(?:localhost|127\.0\.0\.1):[0-9]+\/[a-f0-9]+/);
         if (match) resolve(match[0]);
       });
       child.on('error', reject);

@@ -11,7 +11,7 @@ const page = await fs.readFile(new URL('./player.html', import.meta.url), 'utf8'
 const requestFile = path.join(data, 'youtube-request.txt');
 const stateFile = path.join(data, 'youtube-state.txt');
 const pasteFile = path.join(data, 'youtube-paste.txt');
-let origin, sequence = Date.now(), lastSearch = 0, retryUntil = 0;
+let origin, origins = [], sequence = Date.now(), lastSearch = 0, retryUntil = 0;
 const cache = new Map();
 const clean = value => String(value ?? '').replace(/[\r\n\t]/g, ' ').slice(0, 120);
 function normalizedVideo(value) {
@@ -85,12 +85,31 @@ async function lyrics(query) {
   cache.set(cacheKey, list);
   return list;
 }
+// 1.26.1: other uploads of the same song, for videos whose owner forbids embedding
+// (YouTube errors 101/150). Read from YouTube's public search page; no API key.
+async function alternatives(query, exclude) {
+  const q = clean(query).slice(0, 100);
+  if (!q) return [];
+  const response = await fetch('https://www.youtube.com/results?search_query=' + encodeURIComponent(q), {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Accept-Language': 'es,en;q=0.8' },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) return [];
+  const html = (await response.text()).slice(0, 3_000_000);
+  const ids = [];
+  for (const m of html.matchAll(/"videoId":"([A-Za-z0-9_-]{11})"/g)) {
+    if (m[1] !== exclude && !ids.includes(m[1])) ids.push(m[1]);
+    if (ids.length >= 8) break;
+  }
+  return ids;
+}
 const server = http.createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const json = (body, status = 200) => { res.writeHead(status, {'Content-Type':'application/json'}); res.end(JSON.stringify(body)); };
   try {
-    if (req.headers.host !== new URL(origin).host || (req.headers.origin && req.headers.origin !== origin)) return json({error:'Origin rejected'}, 403);
-    const url = new URL(req.url, origin);
+    const requestOrigin = origins.find(o => new URL(o).host === req.headers.host);
+    if (!requestOrigin || (req.headers.origin && req.headers.origin !== requestOrigin)) return json({error:'Origin rejected'}, 403);
+    const url = new URL(req.url, requestOrigin);
     if (url.pathname === '/' + token && req.method === 'GET') {
       res.writeHead(200, {'Content-Type':'text/html; charset=utf-8','Referrer-Policy':'strict-origin-when-cross-origin'});
       return res.end(page.replaceAll('__TOKEN__', token));
@@ -98,7 +117,7 @@ const server = http.createServer(async (req, res) => {
     if (!url.pathname.startsWith('/' + token + '/')) return json({error:'Invalid session'}, 403);
     const route = url.pathname.slice(token.length + 2);
     if (route === 'request' && req.method === 'GET') return json(await request());
-    if (req.method !== 'POST' || req.headers.origin !== origin) return json({error:'Invalid request'}, 403);
+    if (req.method !== 'POST' || req.headers.origin !== requestOrigin) return json({error:'Invalid request'}, 403);
     let body = '';
     for await (const chunk of req) { body += chunk; if (body.length > 200000) return json({error:'Too large'}, 413); }
     const input = JSON.parse(body);
@@ -118,6 +137,7 @@ const server = http.createServer(async (req, res) => {
       return json({title:clean(metadata.title), channel:clean(metadata.author_name)});
     }
     if (route === 'lyrics') return json(await lyrics(input));
+    if (route === 'alternatives') return json(await alternatives(input.query, current.video));
     if (route !== 'state') return json({error:'Unknown route'}, 404);
     const position = Math.round(Number(input.position)), duration = Math.round(Number(input.duration));
     if (![position,duration].every(v => Number.isSafeInteger(v) && v >= 0) || !['playing','paused','buffering','ended','error','waiting'].includes(input.state)) return json({error:'Invalid state'}, 400);
@@ -128,7 +148,11 @@ const server = http.createServer(async (req, res) => {
   } catch (error) { return json({error: String(error.message || error)}, 400); }
 });
 server.listen(0, '127.0.0.1', () => {
-  origin = `http://127.0.0.1:${server.address().port}`;
+  // 1.26.1: YouTube identifies the embedding page by its Referer. A named host (localhost)
+  // is accepted where a bare IP address may not be; 127.0.0.1 still works too.
+  const port = server.address().port;
+  origin = `http://localhost:${port}`;
+  origins = [origin, `http://127.0.0.1:${port}`];
   console.log(`Abre esta dirección en una ventana del navegador y déjala visible:\n${origin}/${token}\nDatos del mod: ${data}\nCtrl+C cierra el companion.`);
   if (process.platform === 'win32' && process.argv.includes('--open')) {
     const browser = spawn('explorer.exe', [origin + '/' + token], {detached:true, stdio:'ignore'});
