@@ -1,6 +1,6 @@
 id = "musica"
 name = "Show the Lyrics Horizon"
-version = "1.16.0"
+version = "1.16.1"
 description = "Play your own songs inside Minecraft with their lyrics floating in time. J opens the menu, M plays, N next, B previous, K lyrics, comma and period shift this song's lyrics, O takes a photo. Your own playlists: in the menu (J), Lists tab; Y switches the playlist that plays. Songs go in the Mi Música resource pack. Every key can be changed in the menu's Keys tab or in Options > Controls. The text follows the game's language (English, Spanish)."
 authors = ["Dinorap4009", "Hark"]
 license = "MIT"

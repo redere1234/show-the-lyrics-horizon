@@ -1,10 +1,10 @@
 [package]
 name = "mod-musica"
-version = "1.16.0"
+version = "1.16.1"
 edition = "2024"
 
 [dependencies]
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
 
 [package.metadata.horizon]
-sdk = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
+sdk = "c666da0ce8ba97d5542e9d321d40f9df10455e29"

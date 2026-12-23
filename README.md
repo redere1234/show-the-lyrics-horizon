@@ -5,7 +5,7 @@
 
   **Letras sincronizadas, música propia y estilo dentro de Minecraft.**
 
-  [![Versión](https://img.shields.io/badge/Horizon-1.16.0-7c3aed?style=for-the-badge)](horizon-mod.toml)
+  [![Versión](https://img.shields.io/badge/Horizon-1.16.1-7c3aed?style=for-the-badge)](horizon-mod.toml)
   [![Último commit](https://img.shields.io/github/last-commit/redere1234/show-the-lyrics-horizon?style=for-the-badge)](https://github.com/redere1234/show-the-lyrics-horizon/commits/main)
   [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-22c55e?style=for-the-badge)](LICENSE)
 
@@ -26,7 +26,7 @@
 
 ### Cómo instalar Mi Música
 
-1. Descarga el mod [`musica-1.16.0.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest) y el complemento [`MiMusica-1.16.0.zip`](MiMusica-1.16.0.zip).
+1. Descarga el mod [`musica-1.16.1.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest) y el complemento [`MiMusica-1.16.0.zip`](MiMusica-1.16.0.zip).
 2. Extrae `MiMusica-1.16.0.zip`. Dentro encontrarás una carpeta llamada `MiMusica`.
 3. Copia esa carpeta completa dentro de la carpeta `resourcepacks` de Minecraft. También puedes abrirla desde **Opciones → Paquetes de recursos → Abrir carpeta**.
 4. Mete tus canciones en `MiMusica/PON_TUS_CANCIONES_AQUI/`. Se admiten formatos como `mp3`, `m4a`, `wav`, `flac`, `ogg`, `opus`, `webm` y `mp4`.
@@ -39,7 +39,7 @@ Para obtener mejores resultados, usa nombres como `Artista - Título`. Si tienes
 
 ## Instalación del mod
 
-1. Descarga e instala el archivo `.hmod` desde [`musica-1.16.0.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest).
+1. Descarga e instala el archivo `.hmod` desde [`musica-1.16.1.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest).
 2. Abre Horizon y entra en **Opciones → Mods**.
 3. Activa **Show the Lyrics Horizon** y reinicia el juego si Horizon lo solicita.
 4. Instala y activa también el paquete de recursos **Mi Musica** siguiendo los pasos anteriores.
@@ -80,9 +80,13 @@ MiMusica/
 - `horizon-mod.toml`: metadatos y versión de Horizon.
 - `src/lib.rs`, `src/lang.rs` y `src/playlists.rs`: código fuente.
 - `assets/musica/`: fuentes (con sus licencias), idiomas y recursos del mod.
-- `MiMusica-1.16.0.zip`: complemento de recursos necesario para usar música. `MiMusica-1.15.0.zip` es la versión anterior del complemento; tus canciones ya preparadas siguen valiendo con cualquiera de los dos.
+- `MiMusica-1.16.0.zip`: complemento de recursos necesario para usar música. La versión anterior del complemento (1.15.0) ya no está en el repositorio; tus canciones ya preparadas siguen valiendo con cualquiera de los dos.
 - `.github/`: compilación automática (GitHub Actions). Cada etiqueta `vX.Y.Z` publica su `.hmod` en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest).
-- `musica-1.16.0.hmod` (en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest)): paquete `.hmod` listo para cargar.
+- `musica-1.16.1.hmod` (en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest)): paquete `.hmod` listo para cargar.
+
+## Novedades de la versión 1.16.1
+
+- Actualizado a Horizon Nightly 2026-12-20 (build `c666da0`). Sin cambios de funciones; `MiMusica-1.16.0.zip` sigue sirviendo.
 
 ## Novedades de la versión 1.16.0
 
@@ -91,7 +95,7 @@ MiMusica/
 - **Chispas** (pestaña Ritmo y **Opciones → Mods**): chispas de colores que saltan de la letra en cada golpe, en pantalla, en el mundo y en la vista previa. Necesitan una canción con ritmo calculado. Vienen apagadas.
 - **Tema del menú** (pestaña Estilo y **Opciones → Mods**): Morado (el de siempre), Océano, Atardecer, Bosque, Carbón, Caramelo y Dorado.
 - **El ajuste de la letra con `,` y `.` se guarda** entre partidas, por canción (en `horizon-mod-data/musica/desfases.txt`). El aviso dice el número exacto para poner en **PREPARAR_CANCIONES.bat**; cuando lo guardas allí, el ajuste guardado del juego se borra solo para que no se sume dos veces.
-- **Mi Música 1.16.0**: solo cambia `LEEME.txt` (pestaña Teclas, ajuste guardado) y la descripción del paquete. Las herramientas y tus canciones no cambian; `MiMusica-1.15.0.zip` sigue en el repositorio.
+- **Mi Música 1.16.0**: solo cambia `LEEME.txt` (pestaña Teclas, ajuste guardado) y la descripción del paquete. Las herramientas y tus canciones no cambian; el complemento 1.15.0 sigue sirviendo.
 
 ## Novedades de la versión 1.15.0
 
@@ -145,7 +149,7 @@ Este repositorio contiene exactamente el código del `.hmod` publicado (cada ver
 
 ### Installation
 
-1. Download [`musica-1.16.0.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest) and [`MiMusica-1.16.0.zip`](MiMusica-1.16.0.zip).
+1. Download [`musica-1.16.1.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest) and [`MiMusica-1.16.0.zip`](MiMusica-1.16.0.zip).
 2. Install the `.hmod` in Horizon through **Options → Mods**, then enable **Show the Lyrics Horizon**.
 3. Extract `MiMusica-1.16.0.zip`. Copy the complete `MiMusica` folder into Minecraft's `resourcepacks` folder. You can open that folder from **Options → Resource Packs → Open Pack Folder**.
 4. Put your songs in `MiMusica/PON_TUS_CANCIONES_AQUI/`. Supported formats include `mp3`, `m4a`, `wav`, `flac`, `ogg`, `opus`, `webm` and `mp4`.
@@ -168,6 +172,10 @@ For better results, name files like `Artist - Title`. If you already have a sync
 | `O` | Take a photo |
 
 Every key can be changed in the menu (`J`), **Keys** tab ⌨ (click one and press the new key; `Esc` cancels), or in **Options → Controls → Show the Lyrics Horizon**. The menu and messages follow the game's language (English by default; Spanish for Spain and Mexico).
+
+### What's new in 1.16.1
+
+- Built for Horizon Nightly 2026-12-20 (`c666da0`). No feature changes; `MiMusica-1.16.0.zip` still works.
 
 ### What's new in 1.16.0
 
