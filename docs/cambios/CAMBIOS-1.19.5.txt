@@ -1,0 +1,16 @@
+Música 1.19.5 — reproducción PCM continua
+
+- Elimina la reproducción del servidor en fragmentos de 20 segundos.
+- Elimina el solapamiento de 50 ms y los stop/start repetidos entre SoundRefs.
+- Cada canción del servidor usa una sola instancia PCM para toda la pista.
+- El inicio desde el fotograma correspondiente al tiempo autoritativo del servidor se conserva.
+- Se conserva la compensación del breve tiempo que tarda el mezclador en iniciar el sonido.
+- La descarga por partes y la decodificación OGG siguen siendo incrementales; no se vuelve a juntar ni decodificar el OGG completo dentro de un solo hook.
+- Se conserva la interfaz exclusiva del servidor.
+- Se validan PCM mono/estéreo, frecuencia de 8–192 kHz y el límite de fotogramas del API.
+
+Compilar con Horizon Nightly 2026-12-13 (SDK 7ec3f5b):
+  cargo horizon-mod build --wasm
+  cargo horizon-mod check target/horizon-mod/musica.hmod
+
+Este ZIP contiene código fuente, no un .hmod compilado.

@@ -5,11 +5,15 @@
 
   **Letras sincronizadas, música propia y estilo dentro de Minecraft.**
 
-  [![Versión](https://img.shields.io/badge/Horizon-1.16.1-7c3aed?style=for-the-badge)](horizon-mod.toml)
+  [![Versión](https://img.shields.io/badge/Horizon-1.26.0-7c3aed?style=for-the-badge)](horizon-mod.toml)
   [![Último commit](https://img.shields.io/github/last-commit/redere1234/show-the-lyrics-horizon?style=for-the-badge)](https://github.com/redere1234/show-the-lyrics-horizon/commits/main)
   [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-22c55e?style=for-the-badge)](LICENSE)
 
-  <a href="https://github.com/redere1234/show-the-lyrics-horizon/releases/latest">Descargar mod 1.16.0</a>
+  <a href="https://github.com/redere1234/show-the-lyrics-horizon/releases/latest">Descargar mod 1.26.0</a>
+  ·
+  <a href="#música-de-servidor">Servidores</a>
+  ·
+  <a href="#youtube-opcional">YouTube</a>
   ·
   <a href="#complemento-necesario-mi-música">Instalar Mi Música</a>
   ·
@@ -20,13 +24,15 @@
 
 **Show the Lyrics Horizon** convierte tus sesiones de Minecraft en una experiencia musical: reproduce tus canciones desde el paquete de recursos **Mi Música** y muestra sus letras sincronizadas con el ritmo, tanto en pantalla como en el mundo.
 
+En un servidor con el mod, todos oyen la misma música a la vez (cola visible, pausa para todos, votar para saltar) y, si quieres, puedes sincronizar letras con videos de YouTube usando el companion opcional.
+
 ## Complemento necesario: Mi Música
 
 > **Importante:** si quieres escuchar música dentro del mod, necesitas instalar también [`MiMusica-1.16.0.zip`](MiMusica-1.16.0.zip). El `.hmod` instala el mod, pero el complemento **Mi Música** contiene las canciones, carpetas de recursos, herramientas y letras que el mod utiliza. Sin él, el mod puede abrirse, pero no tendrá canciones propias para reproducir.
 
 ### Cómo instalar Mi Música
 
-1. Descarga el mod [`musica-1.16.1.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest) y el complemento [`MiMusica-1.16.0.zip`](MiMusica-1.16.0.zip).
+1. Descarga el mod [`musica-cliente-1.26.0.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest) y el complemento [`MiMusica-1.16.0.zip`](MiMusica-1.16.0.zip).
 2. Extrae `MiMusica-1.16.0.zip`. Dentro encontrarás una carpeta llamada `MiMusica`.
 3. Copia esa carpeta completa dentro de la carpeta `resourcepacks` de Minecraft. También puedes abrirla desde **Opciones → Paquetes de recursos → Abrir carpeta**.
 4. Mete tus canciones en `MiMusica/PON_TUS_CANCIONES_AQUI/`. Se admiten formatos como `mp3`, `m4a`, `wav`, `flac`, `ogg`, `opus`, `webm` y `mp4`.
@@ -39,10 +45,36 @@ Para obtener mejores resultados, usa nombres como `Artista - Título`. Si tienes
 
 ## Instalación del mod
 
-1. Descarga e instala el archivo `.hmod` desde [`musica-1.16.1.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest).
+Desde la 1.25.0 hay **dos** `.hmod` en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest):
+
+- `musica-cliente-1.26.0.hmod`: para tu Minecraft y el de cada jugador. Es solo de cliente, así que entras a **cualquier** servidor, tenga o no el mod.
+- `musica-servidor-1.26.0.hmod`: solo para la carpeta `horizon-mods` del servidor dedicado. Los jugadores no lo necesitan para entrar.
+
+Quita el `musica.hmod` viejo antes de poner el nuevo (solo puede haber uno con el id `musica`).
+
+1. Pon `musica-cliente-1.26.0.hmod` en `%APPDATA%\horizon\horizon-mods`.
 2. Abre Horizon y entra en **Opciones → Mods**.
 3. Activa **Show the Lyrics Horizon** y reinicia el juego si Horizon lo solicita.
 4. Instala y activa también el paquete de recursos **Mi Musica** siguiendo los pasos anteriores.
+
+## Música de servidor
+
+- Pon canciones `.ogg` o `.mp3` (con su `.lrc` si quieres) en `horizon-mod-data/musica/servidor/` del servidor.
+- Al entrar, el menú `J` muestra la pestaña del servidor: biblioteca, cola con la cara de quien puso cada canción, pausa para todos, ±10 s, votar para saltar y rocola en el mundo.
+- **Escuchar por mi cuenta** te saca del sincronizado: la biblioteca del servidor pasa a ser solo tuya. **Volver con todos** te devuelve a la música compartida.
+- En tu mundo de un jugador el mod funciona en modo normal; si lo abres a LAN, tu mundo hace de servidor de música.
+
+## YouTube (opcional)
+
+Sincroniza letras con un video de YouTube o YouTube Music. El audio sale del reproductor oficial de YouTube en tu navegador; el mod muestra la letra a tiempo.
+
+1. Instala [Node.js](https://nodejs.org/) 20 o más nuevo (o `winget install OpenJS.NodeJS.LTS`).
+2. Descarga `musica-companion-1.26.0.zip` de Releases, extráelo y abre `Start-Companion.cmd`. Deja esa ventana abierta.
+3. Se abre una página en tu navegador: pega el enlace del video y pulsa **Enviar a Minecraft**.
+4. En Minecraft: `J`, clic en el buscador, `Ctrl+V` y `Enter` (también puedes escribir el enlace a mano). Pulsa Play en la página.
+5. La letra se busca sola en LRCLIB con el título del video; si no acierta, corrige artista y canción y elige otra.
+
+Deja la página visible (YouTube no deja reproducir oculto). `M` lo detiene, `,` y `.` ajustan el retraso y se guarda por video. No funciona en servidores con música compartida. El companion solo escucha en tu PC (127.0.0.1), no pide claves y no guarda audio ni video.
 
 ## Controles
 
@@ -78,11 +110,37 @@ MiMusica/
 
 - `icon.png`: icono actual del mod, 512×512.
 - `horizon-mod.toml`: metadatos y versión de Horizon.
-- `src/lib.rs`, `src/lang.rs` y `src/playlists.rs`: código fuente.
+- `src/lib.rs`, `src/lang.rs`, `src/playlists.rs`: código del cliente; `src/servidor.rs`: música de servidor; `src/online.rs`: puente con YouTube.
+- `companion/`: companion de YouTube (Node.js) y sus pruebas.
+- `compilar-cliente.bat` y `compilar-servidor.bat`: compilan cada `.hmod` en Windows (ver `COMO-COMPILAR.txt`).
+- `docs/cambios/`: notas de cada versión desde la 1.19.4.
 - `assets/musica/`: fuentes (con sus licencias), idiomas y recursos del mod.
 - `MiMusica-1.16.0.zip`: complemento de recursos necesario para usar música. La versión anterior del complemento (1.15.0) ya no está en el repositorio; tus canciones ya preparadas siguen valiendo con cualquiera de los dos.
 - `.github/`: compilación automática (GitHub Actions). Cada etiqueta `vX.Y.Z` publica su `.hmod` en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest).
-- `musica-1.16.1.hmod` (en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest)): paquete `.hmod` listo para cargar.
+- `musica-cliente-1.26.0.hmod`, `musica-servidor-1.26.0.hmod` y `musica-companion-1.26.0.zip` (en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest)).
+
+## Novedades de la versión 1.26.0
+
+- **YouTube y YouTube Music** con el companion opcional (idea y primera versión de un fan, integrada y mejorada): enlace + `Enter` en el buscador del menú `J`, letra de LRCLIB buscada y elegida sola según el título y la duración del video, retraso guardado por video.
+- La letra de YouTube avanza suave entre reportes (antes saltaba cada 200 ms).
+- Al pasar de YouTube a tus canciones, el cambio tarda ~1 s en vez de 4 s y nunca suenan juntas.
+- YouTube se apaga solo si el mundo resulta ser un servidor con música compartida, para no pelear con ella.
+- Companion en español, sin dependencias raras: solo pide Node.js.
+- Acepta enlaces `m.youtube.com`.
+- README y paquetes al día: el README de la fuente seguía diciendo 1.20.0 / SDK 7ec3f5b.
+- GitHub Actions compila los dos `.hmod` (cliente y servidor), corre las pruebas de Rust y del companion y publica todo en Releases.
+
+## Novedades de las versiones 1.17.0 a 1.25.0
+
+- **1.25.0:** dos `.hmod` (cliente y servidor dedicado): entras a cualquier servidor sin que te saque.
+- **1.24.0:** escuchar por tu cuenta en un servidor; tu mundo local vuelve al modo original.
+- **1.23.x:** rocola en el mundo, caras de los jugadores, mini reproductor movible, cola más compacta.
+- **1.22.0:** música del servidor por un flujo de audio continuo (Horizon c666da0), sincronización más exacta.
+- **1.21.0:** canciones de una hora o más, quitar tus canciones de la cola.
+- **1.20.0:** todos empiezan a la vez, MP3, mover la canción para todos.
+- **1.17.0–1.19.x:** música compartida en servidores y sus arreglos de sincronización.
+
+Las notas completas están en `docs/cambios/`.
 
 ## Novedades de la versión 1.16.1
 

@@ -1,3 +1,4 @@
+#![cfg_attr(feature = "servidor-dedicado", allow(dead_code, unused_imports, unused_variables))]
 //! Show the Lyrics Horizon para Horizon.
 //!
 //! Plays the songs the player puts in the "Mi Música" resource pack, with their synced lyrics
@@ -31,6 +32,8 @@ use mod_api::*;
 #[macro_use]
 mod lang;
 pub mod playlists;
+pub mod servidor;
+mod online;
 use playlists::Playlists;
 
 const ID: &str = "musica";
@@ -40,6 +43,22 @@ const SLOTS: u32 = 100;
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// 1.19.7: the lock, or `None` when it is already held. Horizon can run one hook of this mod
+/// inside another (a host call made from `client_tick_post` may fire the music event, a sound
+/// event or a payload handler: "Hook, depth 1"). A nested hook that waited for a lock its
+/// caller holds would never get it and would be killed at the 100 ms budget, so every hook
+/// that can run nested skips its work instead of waiting.
+fn try_lock<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Whether a song plays, for hooks that must not touch the player's lock (the music event).
+static SONG_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // ---------------------------------------------------------------- lyrics
 
@@ -485,6 +504,10 @@ impl Library {
 }
 
 fn songs() -> Vec<Song> {
+    // 1.17.0: on a server with songs, its songs are the library.
+    if servidor::active() {
+        return servidor::songs();
+    }
     let lib = lock(&LIBRARY);
     lib.slots
         .iter()
@@ -515,8 +538,6 @@ pub fn settings() -> Vec<SettingSpec> {
     vec![
         SettingSpec::range("volume", k("volume"), 0.0, 100.0, 5.0, 100.0).tooltip(tip("volume")),
         SettingSpec::toggle("lyrics", k("lyrics"), true).tooltip(tip("lyrics")),
-        SettingSpec::choice("lyrics_mode", k("lyrics_mode"), [k("mode.world"), k("mode.screen")], 0)
-            .tooltip(tip("lyrics_mode")),
         SettingSpec::choice(
             "lyrics_style",
             k("lyrics_style"),
@@ -554,7 +575,8 @@ pub fn settings() -> Vec<SettingSpec> {
             2,
         )
         .tooltip(tip("lyrics_place")),
-        SettingSpec::range("lyrics_size", k("lyrics_size"), 1.0, 4.0, 0.5, 2.0).tooltip(tip("lyrics_size")),
+        SettingSpec::range("lyrics_size", k("lyrics_size"), 0.5, 5.0, 0.25, 2.0).tooltip(tip("lyrics_size")),
+        SettingSpec::toggle("lyrics_dodge", k("lyrics_dodge"), true).tooltip(tip("lyrics_dodge")),
         SettingSpec::choice(
             "lyrics_color",
             k("lyrics_color"),
@@ -576,8 +598,15 @@ pub fn settings() -> Vec<SettingSpec> {
         )
         .tooltip(tip("repeat")),
         SettingSpec::toggle("mute_game_music", k("mute_game_music"), true).tooltip(tip("mute_game_music")),
+        SettingSpec::toggle("server_mute", k("server_mute"), false).tooltip(tip("server_mute")),
+        SettingSpec::toggle("quiet_in_menu", k("quiet_in_menu"), true).tooltip(tip("quiet_in_menu")),
+        SettingSpec::range("menu_volume", k("menu_volume"), 0.0, 100.0, 5.0, 10.0).tooltip(tip("menu_volume")),
+        SettingSpec::range("widget_x", k("widget_x"), 0.0, 100.0, 5.0, 0.0).tooltip(tip("widget_x")),
+        SettingSpec::range("widget_y", k("widget_y"), 0.0, 100.0, 5.0, 0.0).tooltip(tip("widget_y")),
         SettingSpec::range("lyrics_opacity", k("lyrics_opacity"), 10.0, 100.0, 10.0, 100.0).tooltip(tip("lyrics_opacity")),
         SettingSpec::toggle("crossfade", k("crossfade"), true).tooltip(tip("crossfade")),
+        SettingSpec::toggle("jukebox_listen", k("jukebox_listen"), true).tooltip(tip("jukebox_listen")),
+        SettingSpec::range("jukebox_range", k("jukebox_range"), 8.0, 96.0, 4.0, 24.0).tooltip(tip("jukebox_range")),
         SettingSpec::choice("world_layout", k("world_layout"), LAYOUT_KEYS.iter().map(|s| k(&format!("layout.{s}"))).collect::<Vec<_>>(), 0)
             .tooltip(tip("world_layout")),
         SettingSpec::choice("world_facing", k("world_facing"), FACING_KEYS.iter().map(|s| k(&format!("facing.{s}"))).collect::<Vec<_>>(), 0)
@@ -657,35 +686,72 @@ fn clock(ms: i64) -> String {
 
 #[derive(Default)]
 struct Playing {
+    /// 1.26.0: a YouTube video's position as the companion last reported it.
+    online_ms: Option<i64>,
     song: Song,
     sound: Option<SoundRef>,
     /// Ticks spent waiting for the sound to start.
     ticks: u64,
-    /// `host.millis()` when the sound started playing.
+    /// `host.millis()` when the sound actually became audible.
     start: Option<u64>,
+    /// `host.millis()` when a server PCM sound was submitted to the audio queue.
+    queued_at: Option<u64>,
+    /// Server songs can begin at a non-zero position; local songs leave this at zero.
+    offset_ms: i64,
     /// Milliseconds the game spent paused since then (the sound waits with it).
     paused: u64,
     /// When the current pause began.
     pause_at: Option<u64>,
     /// Turned down while the pause menu shows in multiplayer (the game doesn't pause there).
     quiet: bool,
+    /// 1.21.0: the volume it was turned down to (the setting may change meanwhile).
+    quiet_vol: f32,
     /// It started quiet and turns up once it plays (smooth change of song).
     fade_in: bool,
     /// The next song already started over its last seconds.
     ending: bool,
+    /// 1.22.0: a server song, played through one continuous audio stream.
+    stream: Option<servidor::Stream>,
 }
 
 impl Playing {
+    /// Stops its sound, and the server segment waiting to start if there is one.
+    fn stop_all(&mut self, host: &dyn ClientHost) {
+        if let Some(s) = self.sound {
+            s.stop(host);
+        }
+        if let Some(st) = self.stream.as_mut() {
+            st.stop();
+        }
+    }
+
     /// How far into the song we are, by the game's clock, pauses left out.
     fn ms(&self, now: u64) -> i64 {
+        // 1.22.0: a server song knows exactly what is heard.
+        if let Some(st) = &self.stream {
+            return st.ms(now);
+        }
+        // 1.26.0: a YouTube video: its last reported position, moved on smoothly by the
+        // game's clock until the next report (no 200 ms jumps in the lyrics).
+        if let Some(ms) = self.online_ms {
+            let Some(start) = self.start else { return ms };
+            let since = self.pause_at.unwrap_or(now).saturating_sub(start).min(1500) as i64;
+            return ms.saturating_add(since);
+        }
         let Some(start) = self.start else { return 0 };
         let end = self.pause_at.unwrap_or(now);
-        end.saturating_sub(start).saturating_sub(self.paused) as i64
+        self.offset_ms.saturating_add(end.saturating_sub(start).saturating_sub(self.paused) as i64)
     }
 }
 
 #[derive(Default)]
 struct Player {
+    /// 1.26.0: the YouTube companion session, when one is on.
+    online: Option<online::Session>,
+    online_counter: u64,
+    online_stopped_at: Option<u64>,
+    /// A local song waiting for the YouTube player to stop first.
+    pending_local: Option<(Song, u64)>,
     now: Option<Playing>,
     /// Position in the play order.
     index: usize,
@@ -693,6 +759,8 @@ struct Player {
     seed: u64,
     /// A message shown briefly ("No hay canciones…"), with ticks left.
     toast: Option<(String, u32)>,
+    /// 1.23.2: the face shown on the notice (who put the song), if any.
+    toast_face: Option<u128>,
     /// Client ticks, for the toast and randomness.
     tick: u64,
     /// Lyric lines floating in the world.
@@ -700,10 +768,14 @@ struct Player {
     /// The lyric line last put in the world, and of which song.
     placed: Option<(u32, usize)>,
     spawned: u32,
-    /// `host.millis()` when the pause menu was last drawn.
+    /// `host.millis()` when the pause menu, or a screen opened from it, was last drawn.
     pause_menu_seen: u64,
+    /// 1.20.0: a game screen (pause menu, options, chest, furnace…) is open.
+    in_pause_menus: bool,
     /// Songs fading out after a change, stopped for good when the menu closes the game.
     old: Vec<(SoundRef, u64)>,
+    /// 1.22.0: server songs' streams fading out after a stop or a change.
+    old_streams: Vec<(servidor::Stream, u64)>,
     /// Lyric delay for one song, changed live with the , and . keys (ms, + shows sooner).
     pub song_offset: BTreeMap<u32, i64>,
     /// 1.16.0: those delays as kept between sessions (OFFSETS_FILE), and whether it was read.
@@ -779,6 +851,8 @@ pub fn saved_delta(saved: &[SavedOffset], name: &str, lrc: i64) -> Option<i64> {
 
 /// How long the change of song takes (ticks): the old one fades out as the new one fades in.
 const FADE_OUT_TICKS: u32 = 16;
+/// 1.26.0: how long a local song waits for the YouTube player to stop (it checks 5 times a second).
+const ONLINE_HANDOFF_MS: u64 = 1200;
 const FADE_IN_TICKS: u32 = 14;
 /// The next song starts this long before the end of the one playing.
 const CROSSFADE_MS: i64 = 1600;
@@ -957,27 +1031,37 @@ impl Player {
     }
 
     fn stop(&mut self, host: &dyn ClientHost) {
+        self.stop_online(host);
+        self.pending_local = None;
         self.floating.clear();
         self.placed = None;
-        if let Some(p) = self.now.take() {
-            if let Some(s) = p.sound {
-                s.stop(host);
-            }
+        if let Some(mut p) = self.now.take() {
+            p.stop_all(host);
         }
         for (s, _) in self.old.drain(..) {
             s.stop(host);
+        }
+        for (mut st, _) in self.old_streams.drain(..) {
+            st.stop();
         }
     }
 
     /// Lets go of the song playing: fading out over `ticks` when smooth changes are on.
     fn release(&mut self, host: &dyn ClientHost, ticks: u32) {
+        self.stop_online(host);
         if !host.setting_bool("crossfade").unwrap_or(true) || ticks == 0 {
-            if let Some(p) = self.now.take() {
-                if let Some(s) = p.sound {
-                    s.stop(host);
+            if let Some(mut p) = self.now.take() {
+                p.stop_all(host);
+            }
+        } else if let Some(mut p) = self.now.take() {
+            if let Some(st) = p.stream.take() {
+                if st.playing() {
+                    self.old_streams.push((st, host.millis()));
+                } else {
+                    let mut st = st;
+                    st.stop();
                 }
             }
-        } else if let Some(p) = self.now.take() {
             if let Some(s) = p.sound {
                 if p.start.is_some() && p.pause_at.is_none() {
                     s.fade(host, 0.0, ticks);
@@ -1003,6 +1087,8 @@ impl Player {
             self.toast(tr!("musica.ui.offset_need_song"));
             return;
         };
+        // 1.26.0: a video's delay is kept under its video id, not its changing title.
+        let name = self.online.as_ref().map(|session| session.offset_name()).unwrap_or(name);
         let v = self.song_offset.entry(slot).or_insert(0);
         *v = (*v + by).clamp(-10_000, 10_000);
         let v = *v;
@@ -1062,11 +1148,19 @@ impl Player {
     }
 
     fn toast(&mut self, text: &str) {
+        self.toast_face = None;
         self.toast = Some((text.to_string(), 60));
     }
 
     fn volume(host: &dyn ClientHost) -> f32 {
         ((host.setting_f64("volume").unwrap_or(100.0) / 100.0) as f32).max(0.0)
+    }
+
+    /// 1.21.0: how loud the music stays while a menu or an interface is open: the
+    /// "volume in menus" setting, as a share of the normal volume.
+    fn quiet_volume(host: &dyn ClientHost, volume: f32) -> f32 {
+        let share = (host.setting_f64("menu_volume").unwrap_or(10.0) / 100.0).clamp(0.0, 1.0) as f32;
+        volume * share
     }
 
     fn play_index(&mut self, host: &dyn ClientHost, all: &[Song]) {
@@ -1084,7 +1178,24 @@ impl Player {
     }
 
     fn play_song(&mut self, host: &dyn ClientHost, song: Song) {
+        // 1.17.0: a server song is asked for; the server tells everyone to play it.
+        if song.slot >= servidor::BASE {
+            servidor::ask_play(host, song.slot);
+            return;
+        }
         self.release(host, FADE_OUT_TICKS);
+        // 1.26.0: just left a YouTube video: give the companion a moment to pause it, so the
+        // two never sound together.
+        if let Some(stopped) = self.online_stopped_at {
+            let deadline = stopped.saturating_add(ONLINE_HANDOFF_MS);
+            if host.millis() < deadline {
+                self.pending_local = Some((song, deadline));
+                self.toast(tr!("musica.ui.youtube_switch"));
+                return;
+            }
+            self.online_stopped_at = None;
+        }
+        self.pending_local = None;
         // At the listener, on the jukebox mixer: the game's Music slider doesn't touch it
         // (it plays with Music at 0), and the sound engine pauses it with the game when
         // Escape opens the pause menu, then carries on from the same spot.
@@ -1107,6 +1218,10 @@ impl Player {
     }
 
     fn step(&mut self, host: &dyn ClientHost, by: i64) {
+        if servidor::active() {
+            servidor::ask_step(host, by);
+            return;
+        }
         let all = songs();
         let shuffle = host.setting_bool("shuffle").unwrap_or(false);
         // The songs that can play changed (the pack, or the list in use): a new order.
@@ -1132,6 +1247,15 @@ impl Player {
 
     /// "Previous": back to the start of the song first, the one before when just started.
     fn previous(&mut self, host: &dyn ClientHost) {
+        if servidor::active() {
+            servidor::ask_queue(host);
+            return;
+        }
+        if self.online.is_some() {
+            self.stop(host);
+            self.step(host, -1);
+            return;
+        }
         let now = host.millis();
         // The very song playing starts again, even one picked from outside the list in use.
         if let Some(song) = self.now.as_ref().filter(|p| p.ms(now) > 3000).map(|p| p.song.clone()) {
@@ -1156,8 +1280,108 @@ impl Player {
         }
     }
 
+    /// 1.17.0: does what the server said: play its song from where it is, or stop.
+    fn follow_server(&mut self, host: &dyn ClientHost) {
+        let playing = self.now.as_ref().map(|p| p.song.slot).filter(|&s| s >= servidor::BASE);
+        // 1.18.0: on a server with songs, the player's own pack song stops so the two never
+        // sound together.
+        if servidor::active() && self.now.as_ref().is_some_and(|p| p.song.slot < servidor::BASE) {
+            // Server mode must have exactly one music source. A 30-tick fade of the
+            // personal track can overlap the shared PCM and sound like an echo.
+            self.release(host, 0);
+            for (old_sound, _) in self.old.drain(..) {
+                old_sound.stop(host);
+            }
+        }
+        // A SoundRef can exist for one or more ticks before Horizon reports Playing.
+        // `Playing::ms()` returns 0 before that point; passing that artificial zero to
+        // the server synchronizer made it think the song was far behind and repeatedly
+        // queue the same PCM clip while the first request was still Waiting.
+        // Only expose a local clock once the mixer has actually started the sound.
+        let playing_ms = self.now.as_ref()
+            .filter(|p| p.song.slot >= servidor::BASE && p.start.is_some())
+            .map(|p| p.ms(host.millis()));
+        let action = servidor::client_tick(host, playing, playing_ms);
+        for n in servidor::take_notices() {
+            self.toast(&n);
+        }
+        // The song on its way from the server: how far it got.
+        if let Some(status) = servidor::status() {
+            self.toast = Some((status, 20));
+        }
+        match action {
+            servidor::Action::Nothing => {}
+            servidor::Action::Pause => {
+                // Stop only this listener's sound. The server keeps the shared clock frozen;
+                // on resume it sends the exact new position and this client starts there.
+                self.release(host, 0);
+            }
+            servidor::Action::Stop(who) => {
+                if self.now.as_ref().is_some_and(|p| p.song.slot >= servidor::BASE) {
+                    self.release(host, FADE_OUT_TICKS);
+                    if who.is_empty() {
+                        self.toast(tr!("musica.ui.music_stopped"));
+                    } else {
+                        self.toast(&tr!("musica.ui.server_stopped", who));
+                    }
+                }
+            }
+            servidor::Action::Play { song, feed, from_ms, who } => {
+                // A server song is one continuous PCM sound. The previous implementation
+                // split it into 20-second SoundRefs, overlapped the edges and stopped one
+                // handle while starting the next. Each PCM request goes through a separate
+                // mixer instance, so that stitching can create doubled edges and audible
+                // changes in level. Keep one SoundRef for the complete song; download and
+                // OGG decoding remain incremental beforehand.
+                let same_song = self.now.as_ref().is_some_and(|p| p.song.slot == song.slot);
+                self.release(host, 0);
+                for (old_sound, _) in self.old.drain(..) {
+                    old_sound.stop(host);
+                }
+                let local_volume = if host.setting_bool("server_mute").unwrap_or(false) { 0.0 } else { Self::volume(host) };
+                for (mut st, _) in self.old_streams.drain(..) {
+                    st.stop();
+                }
+                let stream = servidor::Stream::start(host, feed, from_ms, local_volume);
+                if stream.is_none() {
+                    // The mixer refused it (format or length): say so once instead of
+                    // submitting the same PCM again on every tick.
+                    servidor::refuse(song.slot);
+                    self.toast(&tr!("musica.ui.cant_play", song.name.clone()));
+                    return;
+                }
+                let name = song.name.clone();
+                self.now = Some(Playing {
+                    song,
+                    stream,
+                    // `from_ms` already includes the time spent downloading/decoding:
+                    // client_tick advances the authoritative server snapshot before
+                    // asking the mixer to play from this frame.
+                    offset_ms: from_ms.max(0),
+                    ..Default::default()
+                });
+                // A same-song Action::Play is a sync correction, not a new announcement.
+                // Do not reset the notification timer every time the server resynchronizes.
+                if !same_song {
+                    let message = if who.is_empty() {
+                        tr!("musica.ui.server_now", name)
+                    } else {
+                        tr!("musica.ui.server_put", who, name)
+                    };
+                    self.toast = Some((message, 80));
+                    // 1.23.2: the face of who put it, on the notice.
+                    self.toast_face = servidor::face_of(&who);
+                }
+            }
+        }
+    }
+
     /// Plays the song in `slot`, chosen from the menu.
     fn play_slot(&mut self, host: &dyn ClientHost, slot: u32) {
+        if slot >= servidor::BASE {
+            servidor::ask_play(host, slot);
+            return;
+        }
         let all = songs();
         let shuffle = host.setting_bool("shuffle").unwrap_or(false);
         self.rebuild_order(&all, shuffle);
@@ -1175,13 +1399,35 @@ impl Player {
     /// The volume setting changed: the song playing follows it at once.
     fn apply_volume(&self, host: &dyn ClientHost) {
         if let Some(p) = &self.now {
-            if let (Some(sound), false) = (p.sound, p.quiet) {
-                sound.fade(host, Self::volume(host), 2);
+            if let Some(sound) = p.sound {
+                let muted = p.song.slot >= servidor::BASE && host.setting_bool("server_mute").unwrap_or(false);
+                let volume = if muted { 0.0 } else if p.quiet { Self::quiet_volume(host, Self::volume(host)) } else { Self::volume(host) };
+                sound.fade(host, volume, 2);
             }
         }
     }
 
     fn toggle(&mut self, host: &dyn ClientHost) {
+        if servidor::active() {
+            if servidor::current(host).is_some() {
+                servidor::ask_pause(host);
+            } else {
+                let all = songs();
+                let shuffle = host.setting_bool("shuffle").unwrap_or(false);
+                self.rebuild_order(&all, shuffle);
+                let slot = self.order.get(self.index).copied().or(all.first().map(|s| s.slot));
+                match slot {
+                    Some(slot) => servidor::ask_play(host, slot),
+                    None => self.toast(tr!("musica.ui.no_songs")),
+                }
+            }
+            return;
+        }
+        // 1.26.0: M while a local song waits for YouTube to stop: cancel it.
+        if self.pending_local.take().is_some() {
+            self.toast(tr!("musica.ui.music_stopped"));
+            return;
+        }
         if self.now.is_some() {
             self.release(host, FADE_OUT_TICKS);
             self.toast(tr!("musica.ui.music_stopped"));
@@ -1195,10 +1441,20 @@ impl Player {
 
     /// The lyric clock starts on the frame the sound is first heard (not on the next tick).
     fn follow_start(&mut self, host: &dyn ClientHost) {
-        let volume = Self::volume(host);
+        let mut volume = Self::volume(host);
         let Some(p) = &mut self.now else { return };
+        if p.song.slot >= servidor::BASE && host.setting_bool("server_mute").unwrap_or(false) {
+            volume = 0.0;
+        }
         if p.start.is_none() && matches!(p.sound.and_then(|s| s.state(host)), Some(SoundState::Playing)) {
-            p.start = Some(host.millis());
+            let started_at = host.millis();
+            // The PCM cursor was selected from the server snapshot at submission time.
+            // Account for the short wait until the audio engine actually starts it, so
+            // the local clock stays aligned with the server's clock.
+            if let Some(queued_at) = p.queued_at.take() {
+                p.offset_ms = p.offset_ms.saturating_add(started_at.saturating_sub(queued_at) as i64);
+            }
+            p.start = Some(started_at);
             if p.fade_in {
                 p.fade_in = false;
                 if let Some(s) = p.sound {
@@ -1210,6 +1466,10 @@ impl Player {
 
     /// Follows the game's pause so the lyric clock stops exactly while the sound does.
     fn follow_pause(&mut self, host: &dyn ClientHost) {
+        // 1.26.0: YouTube keeps its own clock; the companion reports pauses.
+        if self.online.is_some() {
+            return;
+        }
         let now = host.millis();
         let paused = host.is_paused();
         let Some(p) = &mut self.now else { return };
@@ -1229,6 +1489,11 @@ impl Player {
     /// Called each client tick: follow the sound and move on when it ends.
     fn tick(&mut self, host: &dyn ClientHost) {
         self.tick += 1;
+        if self.pending_local.as_ref().is_some_and(|(_, due)| host.millis() >= *due) {
+            if let Some((song, _)) = self.pending_local.take() {
+                self.play_song(host, song);
+            }
+        }
         if let Some(e) = self.now.as_ref().and_then(|p| p.song.energy.as_ref()) {
             e.work(1);
         }
@@ -1237,6 +1502,16 @@ impl Player {
             *left = left.saturating_sub(1);
             if *left == 0 {
                 self.toast = None;
+            }
+        }
+        // 1.26.0: a YouTube video follows the companion only. Server music takes over if the
+        // world turns out to be a server with songs.
+        if self.online.is_some() {
+            if servidor::active() {
+                self.stop_online(host);
+            } else {
+                self.poll_online(host);
+                return;
             }
         }
         self.follow_start(host);
@@ -1255,14 +1530,101 @@ impl Player {
             }
         }
         self.old = keep;
+        // 1.22.0: server streams fading out: turned down a little each tick, then stopped.
+        let mut keep = Vec::new();
+        for (mut st, at) in self.old_streams.drain(..) {
+            let _ = st.pump(host, 0.0, now);
+            if st.volume() <= 0.001 || now.saturating_sub(at) > 4000 || host.is_paused() {
+                st.stop();
+            } else {
+                keep.push((st, at));
+            }
+        }
+        self.old_streams = keep;
         // Multiplayer doesn't pause: the pause menu turns the song down instead.
-        let menu_up = now.saturating_sub(self.pause_menu_seen) < 300 && !host.is_paused();
-        let volume = Self::volume(host);
+        // 1.19.7: off unless the player turns it on; Esc and the game's settings keep the volume.
+        // No screen drawn for 300 ms: back in the game, the pause chain is over.
+        if now.saturating_sub(self.pause_menu_seen) >= 300 {
+            self.in_pause_menus = false;
+        }
+        let menu_up = host.setting_bool("quiet_in_menu").unwrap_or(true)
+            && self.in_pause_menus
+            && now.saturating_sub(self.pause_menu_seen) < 300
+            && !host.is_paused();
+        let mut volume = Self::volume(host);
+
+        // Decide the local-song crossfade before taking a mutable borrow of
+        // `self.now`. `release` and `after_song` both mutate `self`, so calling
+        // them while `p` is borrowed would fail with E0499 on current Rust.
+        // Finish this transition before the rest of the tick processes `p`.
+        let crossfade_song = self.now.as_ref().and_then(|p| {
+            let active = matches!(
+                p.sound.and_then(|sound| sound.state(host)),
+                Some(SoundState::Playing) | Some(SoundState::Waiting)
+            );
+            let left = p.song.duration.map(|duration| duration - p.ms(now));
+            (active
+                && host.setting_bool("crossfade").unwrap_or(true)
+                && !p.ending
+                && p.pause_at.is_none()
+                && !host.is_paused()
+                && p.song.duration.is_some_and(|duration| duration > 20_000)
+                && p.song.slot < servidor::BASE
+                && left.is_some_and(|remaining| remaining <= CROSSFADE_MS))
+                .then(|| p.song.clone())
+        });
+        if let Some(song) = crossfade_song {
+            self.release(host, 30);
+            self.after_song(host, song);
+            return;
+        }
+
         let Some(p) = &mut self.now else { return };
-        if let Some(sound) = p.sound {
-            if menu_up && !p.quiet {
+        if p.song.slot >= servidor::BASE && host.setting_bool("server_mute").unwrap_or(false) {
+            volume = 0.0;
+        }
+        let quiet_to = Self::quiet_volume(host, volume);
+        // 1.22.0: a server song's stream: fed, turned up or down, and followed to its end.
+        if let Some(st) = p.stream.as_mut() {
+            if menu_up {
                 p.quiet = true;
-                sound.fade(host, 0.02, 4);
+                p.quiet_vol = quiet_to;
+            } else {
+                p.quiet = false;
+            }
+            let target = if p.quiet { quiet_to } else { volume };
+            let result = st.pump(host, target, now);
+            if p.start.is_none() && st.playing() {
+                p.start = Some(now);
+            }
+            match result {
+                servidor::Pump::Going => {}
+                servidor::Pump::Ended => {
+                    // The server picks what comes after a server song; on one's own, the
+                    // next song of the library plays here.
+                    self.now = None;
+                    if servidor::solo() {
+                        servidor::solo_ended(host);
+                    }
+                }
+                servidor::Pump::Failed => {
+                    let name = p.song.name.clone();
+                    let slot = p.song.slot;
+                    if let Some(mut st) = p.stream.take() {
+                        st.stop();
+                    }
+                    self.now = None;
+                    servidor::refuse(slot);
+                    self.toast(&tr!("musica.ui.cant_play", name));
+                }
+            }
+            return;
+        }
+        if let Some(sound) = p.sound {
+            if menu_up && (!p.quiet || (p.quiet_vol - quiet_to).abs() > 0.001) {
+                p.quiet = true;
+                p.quiet_vol = quiet_to;
+                sound.fade(host, quiet_to, 4);
             } else if !menu_up && p.quiet {
                 p.quiet = false;
                 sound.fade(host, volume, 4);
@@ -1275,30 +1637,31 @@ impl Player {
                 if !host.is_paused() {
                     p.ticks += 1;
                 }
-                if p.ticks > 100 {
+                // A whole server song is a large PCM clip: give the mixer longer to take it.
+                let limit = if p.song.slot >= servidor::BASE { 300 } else { 100 };
+                if p.ticks > limit {
+                    // Stop the handle too, so a late start can't sound over the retry.
+                    if let Some(sound) = p.sound {
+                        sound.stop(host);
+                    }
                     let slot = p.song.slot;
                     self.now = None;
                     self.toast(&tr!("musica.ui.cant_play", slot));
                 }
             }
-            Some(SoundState::Playing) | Some(SoundState::Waiting) => {
+            Some(SoundState::Waiting) => {
+                // The audio engine has accepted the handle but has not started rendering
+                // it yet. Do not advance the shared song clock or schedule another PCM
+                // slice until the current slice is genuinely Playing.
+            }
+            Some(SoundState::Playing) => {
                 if p.start.is_none() {
+                    if let Some(queued_at) = p.queued_at.take() {
+                        p.offset_ms = p.offset_ms.saturating_add(now.saturating_sub(queued_at) as i64);
+                    }
                     p.start = Some(now);
                 }
-                // Smooth change: the next song comes in over the last seconds of this one.
-                let left = p.song.duration.map(|d| d - p.ms(now));
-                if host.setting_bool("crossfade").unwrap_or(true)
-                    && !p.ending
-                    && p.pause_at.is_none()
-                    && !host.is_paused()
-                    && p.song.duration.is_some_and(|d| d > 20_000)
-                    && left.is_some_and(|l| l <= CROSSFADE_MS)
-                {
-                    p.ending = true;
-                    let song = p.song.clone();
-                    self.release(host, 30);
-                    self.after_song(host, song);
-                }
+                // The segment plays; `pump` above hands over the next one.
             }
             _ => {
                 // It ended on its own: next one, as "repeat" says.
@@ -1306,6 +1669,10 @@ impl Player {
                 self.now = None;
                 self.floating.clear();
                 self.placed = None;
+                // 1.17.0: the server picks what comes after a server song.
+                if song.slot >= servidor::BASE {
+                    return;
+                }
                 self.after_song(host, song);
             }
         }
@@ -1313,6 +1680,61 @@ impl Player {
 }
 
 // ---------------------------------------------------------------- drawing
+
+/// 1.23.0: when the chat screen was last drawn, and where the boss bars ended (and when).
+static CHAT_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BOSS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BOSS_BOTTOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 1.23.0: the now-playing box's width as last drawn (0: not shown), as f32 bits.
+static WIDGET_W: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn set_widget_width(w: f32) {
+    WIDGET_W.store(w.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 1.23.0: where the now-playing box is on a screen of `size`, from its settings.
+fn widget_rect(host: &dyn ClientHost, size: [f32; 2]) -> Option<[f32; 4]> {
+    let tw = f32::from_bits(WIDGET_W.load(std::sync::atomic::Ordering::Relaxed));
+    if tw <= 0.0 {
+        return None;
+    }
+    let [w, h] = size;
+    let px = (host.setting_f64("widget_x").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
+    let py = (host.setting_f64("widget_y").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
+    Some([2.0 + (w - tw - 4.0).max(0.0) * px, 2.0 + (h - 32.0).max(0.0) * py, tw, 28.0])
+}
+
+/// 1.23.0: the transport icons, drawn with triangles instead of font symbols.
+#[derive(Clone, Copy)]
+enum Icon {
+    Play,
+    Pause,
+    Prev,
+    Next,
+}
+
+fn icon(draw: &mut dyn DrawContext, kind: Icon, c: [f32; 2], size: f32, color: u32) {
+    let v = |x: f32, y: f32| GuiVertex { pos: [c[0] + x * size, c[1] + y * size], argb: color };
+    let tri = |a: (f32, f32), b: (f32, f32), d: (f32, f32)| [v(a.0, a.1), v(b.0, b.1), v(d.0, d.1)];
+    let rect = |x0: f32, x1: f32| [tri((x0, -0.5), (x1, -0.5), (x1, 0.5)), tri((x0, -0.5), (x1, 0.5), (x0, 0.5))];
+    let mut t: Vec<[GuiVertex; 3]> = Vec::new();
+    match kind {
+        Icon::Play => t.push(tri((-0.4, -0.5), (0.5, 0.0), (-0.4, 0.5))),
+        Icon::Pause => {
+            t.extend(rect(-0.45, -0.12));
+            t.extend(rect(0.12, 0.45));
+        }
+        Icon::Next => {
+            t.push(tri((-0.6, -0.5), (0.1, 0.0), (-0.6, 0.5)));
+            t.push(tri((-0.1, -0.5), (0.6, 0.0), (-0.1, 0.5)));
+        }
+        Icon::Prev => {
+            t.push(tri((0.6, -0.5), (-0.1, 0.0), (0.6, 0.5)));
+            t.push(tri((0.1, -0.5), (-0.6, 0.0), (0.1, 0.5)));
+        }
+    }
+    draw.triangles(&t);
+}
 
 /// A line of text with its left edge at `x` and top at `y`, scaled by `scale`.
 fn paint(draw: &mut dyn DrawContext, text: &str, x: f32, y: f32, scale: f32, color: u32, shadow: bool) {
@@ -2652,7 +3074,7 @@ impl Musica {
     }
 
     fn draw(&self, host: &dyn ClientHost, draw: &mut dyn DrawContext) {
-        let mut player = lock(&self.player);
+        let Some(mut player) = try_lock(&self.player) else { return };
         player.follow_start(host);
         player.follow_pause(host);
         let [w, h] = draw.size();
@@ -2661,12 +3083,34 @@ impl Musica {
         set_lyric_alpha((host.setting_f64("lyrics_opacity").unwrap_or(100.0) / 100.0) as f32);
 
         if let Some((text, left)) = &player.toast {
-            let a = (*left as f32 / 15.0).min(1.0);
-            // A long message shrinks to fit a narrow screen instead of running off its sides.
-            let fit = ((w - 8.0) / draw.text_width(text).max(1.0)).clamp(0.5, 1.0);
-            scaled_text(draw, text, w / 2.0, h * 0.30, fit, argb(0xFFFF55, a), true);
+            // 1.23.2: the mod's own notice, opposite the now-playing box. It keeps one size
+            // (no more shrinking): a long song name is cut with "…" so it never leaves the
+            // card, and a server song shows the face of who put it.
+            let a = (*left as f32 / 12.0).min(1.0);
+            let card_w = (w * 0.42).clamp(120.0, 280.0).min((w - 16.0).max(80.0));
+            let face = player.toast_face;
+            let lead = if face.is_some() { 12.0 } else { 0.0 };
+            let line = menu::fit_parts(&|t: &str| draw.text_width(t), "", text, "", card_w - 12.0 - lead);
+            let used = draw.text_width(&line) + 12.0 + lead;
+            let cw = used.min(card_w).max(60.0);
+            let widget_left = host.setting_f64("widget_x").unwrap_or(0.0) < 50.0;
+            let x = if widget_left { w - cw - 6.0 } else { 6.0 };
+            let y = 34.0;
+            draw.fill_gradient([x, y, cw, 18.0], argb(0x201030, a * 0.9), argb(0x100818, a * 0.9));
+            draw.fill([x, y, 2.0, 18.0], argb(0xB36BFF, a));
+            draw.fill([x, y + 17.0, cw, 1.0], argb(0xB36BFF, a * 0.5));
+            if let Some(uuid) = face.filter(|_| a > 0.3) {
+                let _ = draw.gui_paint(&[GuiDraw::PlayerFace { uuid, x: (x + 6.0) as i32, y: (y + 5.0) as i32, size: 8, hat: true, flip: false, color: 0xFFFFFFFF }]);
+            }
+            draw.text(&line, [x + 6.0 + lead, y + 5.0], argb(0xFFFFFF, a), true);
         }
-        let Some(p) = &player.now else { return };
+        let Some(p) = &player.now else {
+            set_widget_width(0.0);
+            return;
+        };
+        if !host.setting_bool("widget").unwrap_or(true) {
+            set_widget_width(0.0);
+        }
         let now = host.millis();
         let raw = p.ms(now);
         let paused = p.pause_at.is_some();
@@ -2688,7 +3132,10 @@ impl Musica {
         let beat_now = energy.as_deref().map(|e| (e.level.as_slice(), (raw / 50) as usize));
         let vis = if lite() { 0 } else { host.setting_choice("visualizer").unwrap_or(0) };
         if host.setting_bool("widget").unwrap_or(true) {
-            let title = format!("{} {name}", if paused { "⏸" } else { "♪" });
+            // 1.23.0: a drawn play/pause icon, and the face of who put a server song.
+            let who_face = if p.song.slot >= servidor::BASE { servidor::current_who().and_then(|w| servidor::face_of(&w)) } else { None };
+            let lead = if who_face.is_some() { 22.0 } else { 11.0 };
+            let title = name.clone();
             let time = if waiting {
                 tr!("musica.ui.loading").to_string()
             } else {
@@ -2702,34 +3149,67 @@ impl Musica {
                 }
             };
             let bars_w = if vis > 0 && beat_now.is_some() && !waiting && !paused { 30.0 } else { 0.0 };
-            let tw = (tw(draw, &title).max(tw(draw, &time) + bars_w) + 10.0).clamp(90.0, (w - 4.0).max(90.0));
-            let mut right = host.setting_choice("widget_corner").unwrap_or(0) == 1;
+            // 1.23.2: one steady size: it never grows with a long name. The name that
+            // doesn't fit slides slowly across the box instead.
+            let max_w = (w * 0.34).clamp(110.0, 170.0).min((w - 4.0).max(90.0));
+            let tw = (tw(draw, &title) + lead).max(tw(draw, &time) + bars_w) + 10.0;
+            let tw = tw.clamp(110.0_f32.min(max_w), max_w);
+            // 1.21.0: the box goes where the player moved it (from the menu's arrows).
+            let mut px = (host.setting_f64("widget_x").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
+            let py = (host.setting_f64("widget_y").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
             let mut hidden = false;
-            if host.setting_bool("dodge_f3").unwrap_or(true) {
+            // Near the top it keeps clear of the F3 screen's text, as before.
+            if py < 0.15 && host.setting_bool("dodge_f3").unwrap_or(true) {
+                let right = px >= 0.5;
                 let corner = |r: bool| if r { mod_api::Corner::TopRight } else { mod_api::Corner::TopLeft };
                 if !host.native_corner_shown(corner(right)) {
-                    if host.native_corner_shown(corner(!right)) { right = !right } else { hidden = true }
+                    if host.native_corner_shown(corner(!right)) { px = 1.0 - px } else { hidden = true }
                 }
             }
-            let x = if right { w - tw - 2.0 } else { 2.0 };
+            let x = 2.0 + (w - tw - 4.0).max(0.0) * px;
+            let wy = 2.0 + (h - 32.0).max(0.0) * py;
             // A long song name is cut with "…" so it stays inside the box.
-            let title = menu::fit_parts(&|t: &str| draw.text_width(t), "", &title, "", tw - 8.0);
+            let room = tw - 8.0 - lead;
+            let full_w = draw.text_width(&title);
+            set_widget_width(if hidden { 0.0 } else { tw });
             if !hidden {
-                draw.fill_gradient([x, 2.0, tw, 28.0], 0xC0201030, 0xC0100818);
-                draw.fill([x, 2.0, 2.0, 28.0], 0xFFB36BFF);
-                draw.text(&title, [x + 5.0, 5.0], 0xFFFFFFFF, true);
-                draw.text(&time, [x + 5.0, 15.0], 0xFFBBAADD, true);
+                draw.fill_gradient([x, wy, tw, 28.0], 0xC0201030, 0xC0100818);
+                draw.fill([x, wy, 2.0, 28.0], 0xFFB36BFF);
+                icon(draw, if paused { Icon::Pause } else { Icon::Play }, [x + 8.5, wy + 7.0], 6.0, 0xFFFFFFFF);
+                if let Some(uuid) = who_face {
+                    let _ = draw.gui_paint(&[GuiDraw::PlayerFace { uuid, x: (x + 14.0) as i32, y: (wy + 3.0) as i32, size: 8, hat: true, flip: false, color: 0xFFFFFFFF }]);
+                }
+                let tx = x + 3.0 + lead;
+                if full_w <= room {
+                    draw.text(&title, [tx, wy + 3.0], 0xFFFFFFFF, true);
+                } else if draw.push_clip([tx, wy + 1.0, room, 11.0]).is_ok() {
+                    // Pauses a moment at the start, then slides, and starts over.
+                    let gap = 24.0;
+                    let span = full_w + gap;
+                    let t = (now % 1_000_000) as f32 / 1000.0;
+                    let cycle = span / 22.0 + 1.5;
+                    let phase = t % cycle;
+                    let off = if phase < 1.5 { 0.0 } else { (phase - 1.5) * 22.0 };
+                    draw.text(&title, [tx - off, wy + 3.0], 0xFFFFFFFF, true);
+                    draw.text(&title, [tx - off + span, wy + 3.0], 0xFFFFFFFF, true);
+                    let _ = draw.pop_clip();
+                } else {
+                    let cut = menu::fit_parts(&|t: &str| draw.text_width(t), "", &title, "", room);
+                    draw.text(&cut, [tx, wy + 3.0], 0xFFFFFFFF, true);
+                }
+                let time = menu::fit_parts(&|t: &str| draw.text_width(t), "", &time, "", tw - 10.0 - bars_w);
+                draw.text(&time, [x + 5.0, wy + 13.0], 0xFFBBAADD, true);
                 if let Some(d) = duration.filter(|d| *d > 0) {
                     let f = (raw as f32 / d as f32).clamp(0.0, 1.0);
-                    draw.fill([x + 5.0, 25.0, tw - 10.0, 2.0], 0x60FFFFFF);
-                    draw.fill([x + 5.0, 25.0, (tw - 10.0) * f, 2.0], 0xFFB36BFF);
+                    draw.fill([x + 5.0, wy + 23.0, tw - 10.0, 2.0], 0x60FFFFFF);
+                    draw.fill([x + 5.0, wy + 23.0, (tw - 10.0) * f, 2.0], 0xFFB36BFF);
                 }
                 if let Some((e, i)) = beat_now.filter(|_| bars_w > 0.0) {
                     for b in 0..7usize {
                         let v = e.get(i.saturating_sub(b * 2)).copied().unwrap_or(0) as f32 / 9.0;
                         let bh = 1.0 + v * 8.0;
                         let col = hsv(b as f32 * 0.08 + now as f32 / 6000.0);
-                        draw.fill([x + tw - 6.0 - (b as f32 + 1.0) * 3.5, 23.0 - bh, 2.5, bh], argb(col, 0.9));
+                        draw.fill([x + tw - 6.0 - (b as f32 + 1.0) * 3.5, wy + 21.0 - bh, 2.5, bh], argb(col, 0.9));
                     }
                 }
             }
@@ -2751,7 +3231,9 @@ impl Musica {
         }
 
         // A banner with the song's name when it starts, and how sure we are it's the right song.
-        if host.setting_bool("banner").unwrap_or(true) && !waiting && raw < 4200 {
+        // On a server the song announcement is already shown in the side notification;
+        // do not place a second large banner over the middle of the screen.
+        if p.song.slot < servidor::BASE && host.setting_bool("banner").unwrap_or(true) && !waiting && raw < 4200 {
             let a = (raw as f32 / 400.0).min(1.0).min(((4200 - raw) as f32 / 700.0).clamp(0.0, 1.0));
             set_bold(font == 1);
             let look = make_look(host);
@@ -2799,7 +3281,8 @@ impl Musica {
         }
         set_ttf(ttf_pick);
         let current = lyrics.current(ms);
-        let world = host.setting_choice("lyrics_mode").unwrap_or(0) == 0;
+        // 1.21.0: lyrics are always on screen; the floating lines in the world are gone.
+        let world = false;
         let camera = if world { host.camera() } else { None };
 
         if let Some(camera) = camera {
@@ -2826,10 +3309,19 @@ impl Musica {
         }
         let gap = 3.0 * scale;
         let block = heights.iter().sum::<f32>() + gap * (heights.len() as f32 - 1.0);
+        // 1.23.0: lyrics keep clear of boss bars (top) and the open chat (bottom).
+        let dodge = host.setting_bool("lyrics_dodge").unwrap_or(true);
+        let now_ms = host.millis();
+        let top = if dodge && now_ms.saturating_sub(BOSS_SEEN.load(std::sync::atomic::Ordering::Relaxed)) < 250 {
+            (BOSS_BOTTOM.load(std::sync::atomic::Ordering::Relaxed) as f32 + 6.0).max(36.0)
+        } else {
+            36.0
+        };
+        let chat_up = if dodge && now_ms.saturating_sub(CHAT_SEEN.load(std::sync::atomic::Ordering::Relaxed)) < 250 { 34.0 } else { 0.0 };
         let centre = match host.setting_choice("lyrics_place").unwrap_or(2) {
-            0 => 36.0 + block / 2.0,
+            0 => top + block / 2.0,
             1 => h / 2.0 - 20.0,
-            _ => h - 66.0 - block / 2.0,
+            _ => h - 66.0 - chat_up - block / 2.0,
         };
         let context = host.setting_bool("lyrics_context").unwrap_or(true);
         if context && g0 > 0 && !lyrics.lines[g0 - 1].text.trim().is_empty() {
@@ -3099,6 +3591,33 @@ mod menu {
         Crossfade,
         Banner,
         MuteGame,
+        // Server playback controls (local mute never changes the shared server state).
+        ServerPause,
+        ServerSkip,
+        QueueRefresh,
+        ServerMute,
+        /// 1.19.7: this player's own volume, from the server view (nobody else hears a change).
+        ServerVolDown,
+        ServerVolUp,
+        /// 1.19.7: move the shared song 10 s back or ahead, for everyone.
+        ServerBack,
+        ServerForward,
+        /// 1.21.0: how loud the music stays in menus and interfaces (chests, furnaces…).
+        MenuVolDown,
+        MenuVolUp,
+        /// 1.21.0: move the now-playing box around the screen.
+        ServerWidget,
+        /// 1.24.0: listen on my own / back to the shared music.
+        Solo,
+        /// 1.23.0: the jukebox where I stand, or none.
+        JukeboxHere,
+        JukeboxClear,
+        WidgetLeft,
+        WidgetRight,
+        WidgetUp,
+        WidgetDown,
+        /// 1.21.0: the ✖ at the end of row `n` of the queue: take my song out.
+        QueueDel(usize),
         // Letras
         Lyrics,
         Mode,
@@ -3162,6 +3681,7 @@ mod menu {
             use Act::*;
             match self {
                 VolDown | VolUp | SyncDown | SyncUp | SongSyncDown | SongSyncUp | Shuffle | Repeat | Widget | Corner | Crossfade | Banner | MuteGame => Some(0),
+                ServerPause | ServerSkip | QueueRefresh | ServerMute | ServerVolDown | ServerVolUp | ServerBack | ServerForward | MenuVolDown | MenuVolUp | ServerWidget | WidgetLeft | WidgetRight | WidgetUp | WidgetDown | JukeboxHere | JukeboxClear | Solo | QueueDel(_) => Some(SERVER_TAB),
                 Lyrics | Mode | SizeDown | SizeUp | AlphaDown | AlphaUp | DistDown | DistUp | LinesDown | LinesUp | Place | Context | Layout | Facing => Some(1),
                 StyleDown | StyleUp | ColorDown | ColorUp | FontDown | FontUp | TtfDown | TtfUp | Boxed | Theme => Some(2),
                 FxDown | FxUp | SourceDown | SourceUp | RhythmDown | RhythmUp | Visualizer | Sparks => Some(3),
@@ -3173,15 +3693,19 @@ mod menu {
     }
 
     const ROW_H: f32 = 18.0;
+    /// 1.23.2: the server queue's rows are closer together so more songs fit.
+    const QROW: f32 = 14.0;
     const GAP: f32 = 2.0;
     const OFF: [f32; 4] = [-5000.0, -5000.0, 1.0, 1.0];
-    const TABS: [&str; 6] = ["musica.ui.tab.music", "musica.ui.tab.lyrics", "musica.ui.tab.style", "musica.ui.tab.rhythm", "musica.ui.tab.lists", "musica.ui.tab.keys"];
-    const NTABS: usize = 6;
-    const TAB_ICONS: [&str; 6] = ["♫", "✎", "✦", "♥", "☰", "⌨"];
+    const TABS: [&str; 7] = ["musica.ui.tab.music", "musica.ui.tab.lyrics", "musica.ui.tab.style", "musica.ui.tab.rhythm", "musica.ui.tab.lists", "musica.ui.tab.keys", "musica.ui.tab.server"];
+    const NTABS: usize = 7;
+    const TAB_ICONS: [&str; 7] = ["♫", "✎", "✦", "♥", "☰", "⌨", "◉"];
     /// The playlists tab.
     const LISTS: usize = 4;
     /// The keys tab: the mod's keys, rebound with a click and a key press.
     const KEYS_TAB: usize = 5;
+    /// Server-only queue and shared playback controls.
+    const SERVER_TAB: usize = 6;
     /// The order the keys show in on the keys tab (two columns, read down).
     const KEY_ORDER: [&str; 9] = ["play", "next", "previous", "lyrics", "menu", "sooner", "later", "playlist", "photo"];
     /// The little "+" button at the end of each song row on the playlists tab.
@@ -3219,6 +3743,8 @@ mod menu {
 
     #[derive(Default)]
     pub struct Menu {
+        /// 1.23.0: the now-playing box being dragged: where the mouse grabbed it, inside it.
+        pub dragging: Option<[f32; 2]>,
         pub widgets: Widgets,
         acts: Vec<(WidgetId, Act, [f32; 4])>,
         search: Option<WidgetId>,
@@ -3254,6 +3780,10 @@ mod menu {
         step: f32,
         /// Where the list's name box sits on the Listas tab.
         name_rect: [f32; 4],
+        /// Server queue list area in the dedicated server tab.
+        server_queue_y: f32,
+        server_queue_rows: usize,
+        server_queue_scroll: usize,
         /// Each shown button's whole label, when what fits on it is shorter (for its tooltip).
         full_labels: Vec<([f32; 4], String)>,
         /// The keys as the player has them bound (read once each time the menu opens).
@@ -3432,6 +3962,8 @@ mod menu {
         pub fn opened(&mut self) {
             self.size = [0.0, 0.0];
             self.scroll = 0;
+            self.tab = if servidor::active() { SERVER_TAB } else { 0 };
+            self.server_queue_scroll = 0;
             self.close = false;
             self.keys = None;
             self.bound = None;
@@ -3463,7 +3995,10 @@ mod menu {
 
         /// The mouse wheel: the list's songs when it is over them, else the song list.
         pub fn scroll_at(&mut self, at: [f32; 2], by: i64) {
-            if self.tab == LISTS && at[0] >= self.right[0] {
+            if self.tab == SERVER_TAB && at[0] >= self.right[0] {
+                let max = servidor::queue().len().saturating_sub(self.server_queue_rows) as i64;
+                self.server_queue_scroll = (self.server_queue_scroll as i64 + by).clamp(0, max.max(0)) as usize;
+            } else if self.tab == LISTS && at[0] >= self.right[0] {
                 self.pl_scroll_by(by);
             } else {
                 self.scroll_by(by);
@@ -3519,7 +4054,7 @@ mod menu {
             self.right = [rx - pad, top, col + pad * 2.0, panel_h];
 
             // Left: search, the song list, and the scroll arrows.
-            let field = self.widgets.add_text_field(TextField::new([lx, top + 19.0, col, 16.0], 64));
+            let field = self.widgets.add_text_field(TextField::new([lx, top + 19.0, col, 16.0], 512));
             if let Some(text) = search {
                 if let Some(f) = self.widgets.text_field_mut(field) {
                     f.set_value(&text);
@@ -3537,7 +4072,57 @@ mod menu {
             self.add([lx, arrows, half, ROW_H], Act::Up);
             self.add([lx + half + GAP, arrows, half, ROW_H], Act::Down);
 
-            // Right: what plays (drawn), the controls, the tabs, then the tab's settings.
+            // Dedicated server view: only the shared library, global transport, local mute
+            // and queue. Personal playback/settings widgets are not created in this mode.
+            if servidor::active() {
+                self.tab = SERVER_TAB;
+                self.name_field = None;
+                self.name_rect = OFF;
+                self.progress_y = top + 40.0;
+                let close_y = top + panel_h - 22.0;
+                let mut step = 20.0f32;
+                // 1.23.2: the buttons start right under the song (no empty gap) and the
+                // now-playing box's switch and arrows share one row, to leave the queue room.
+                let start = top + 52.0;
+                while step > 14.0 && start + 8.0 * step + 26.0 > close_y - 2.0 {
+                    step -= 1.0;
+                }
+                let rh = step - 2.0;
+                self.step = step;
+                self.tabs_y = start - 20.0; // retained only as an internal layout anchor
+                // ⏪ pause ⏩: the jumps sit at both ends of the shared pause.
+                let jump = 46.0f32.min(col / 4.0);
+                self.add([rx, start, jump, rh], Act::ServerBack);
+                self.add([rx + jump + GAP, start, col - 2.0 * (jump + GAP), rh], Act::ServerPause);
+                self.add([rx + col - jump, start, jump, rh], Act::ServerForward);
+                self.add([rx, start + step, half, rh], Act::ServerSkip);
+                self.add([rx + half + GAP, start + step, half, rh], Act::ServerMute);
+                // Local volume: only this player's speakers, the others keep theirs.
+                self.pair(rx, start + 2.0 * step, col, Act::ServerVolDown, Act::ServerVolUp);
+                // 1.21.0: how loud it stays in menus, and the now-playing box: on/off and where.
+                self.pair(rx, start + 3.0 * step, col, Act::MenuVolDown, Act::MenuVolUp);
+                self.add([rx, start + 4.0 * step, half, rh], Act::ServerWidget);
+                let arrow = (half - 3.0 * GAP) / 4.0;
+                for (i, a) in [Act::WidgetLeft, Act::WidgetUp, Act::WidgetDown, Act::WidgetRight].into_iter().enumerate() {
+                    self.add([rx + half + GAP + i as f32 * (arrow + GAP), start + 4.0 * step, arrow, rh], a);
+                }
+                // 1.23.0: the jukebox: where I stand, or none.
+                self.add([rx, start + 5.0 * step, half, rh], Act::JukeboxHere);
+                self.add([rx + half + GAP, start + 5.0 * step, half, rh], Act::JukeboxClear);
+                // 1.24.0: on my own, or with everyone.
+                self.add([rx, start + 6.0 * step, col, rh], Act::Solo);
+                self.server_queue_y = start + 7.0 * step + 4.0;
+                // The vote count is shown on the skip button; leave room for the queue title.
+                self.server_queue_rows = ((close_y - self.server_queue_y - 25.0) / QROW).floor().max(0.0) as usize;
+                for r in 0..self.server_queue_rows {
+                    let y = self.server_queue_y + 12.0 + r as f32 * QROW - 2.0;
+                    self.add([rx + col - ADD_W - 4.0, y, ADD_W, QROW - 1.0], Act::QueueDel(r));
+                }
+                self.add([rx, close_y, col, ROW_H], Act::Close);
+                return;
+            }
+
+            // Personal mode: what plays, transport, tabs and individual settings.
             self.progress_y = top + 40.0;
             let y = top + 46.0;
             let close_y = top + panel_h - 22.0;
@@ -3576,8 +4161,7 @@ mod menu {
 
             // Letras
             let mut y = start;
-            self.add([rx, y, half, rh], Act::Lyrics);
-            self.add([rx + half + GAP, y, half, rh], Act::Mode);
+            self.add([rx, y, col, rh], Act::Lyrics);
             y += step;
             self.pair(rx, y, col, Act::SizeDown, Act::SizeUp);
             y += step;
@@ -3622,6 +4206,19 @@ mod menu {
             self.add([rx, y, col, rh], Act::Sparks);
             y += step + 2.0;
             self.preview[3] = [rx, y, col, (close_y - y - 4.0).max(0.0)];
+
+            // Servidor: controls that affect everyone, plus a separate local mute.
+            let mut y = start;
+            self.add([rx, y, col, rh], Act::ServerPause);
+            y += step;
+            self.add([rx, y, half, rh], Act::ServerSkip);
+            self.add([rx + half + GAP, y, half, rh], Act::QueueRefresh);
+            y += step;
+            self.add([rx, y, col, rh], Act::ServerMute);
+            y += step + 3.0;
+            self.server_queue_y = y;
+            // Reserve space for the vote and queue headings plus the bottom action row.
+            self.server_queue_rows = ((close_y - y - 32.0) / ROW_H).floor().max(0.0) as usize;
 
             // Listas: which list, its name, use it, then its songs.
             for r in 0..rows {
@@ -3716,7 +4313,7 @@ mod menu {
             let b = |k: &str, d: bool| host.setting_bool(k).unwrap_or(d);
             let c = |k: &str, d: u32| host.setting_choice(k).unwrap_or(d) as usize;
             let playing = player.now.as_ref().map(|p| p.song.slot);
-            let world = c("lyrics_mode", 0) == 0;
+            let world = false;
             Some(match act {
                 Act::Row(r) => {
                     let slot = *self.shown.get(self.scroll + r)?;
@@ -3727,21 +4324,35 @@ mod menu {
                         None if song.instrumental() => " ♪".to_string(),
                         None => String::new(),
                     };
-                    let lead = if playing == Some(slot) { PLAYING.to_string() } else { String::new() };
+                    let lead = if playing == Some(slot) { PLAYING.to_string() } else if servidor::active() { "+ ".to_string() } else { String::new() };
                     (format!("{lead}{SEP}{}{SEP}{mark}", song.name), true)
                 }
                 Act::Up => ("▲".into(), self.scroll > 0),
                 Act::Down => ("▼".into(), self.scroll + self.rows < self.shown.len()),
-                Act::Prev => ("⏮".into(), !all.is_empty()),
-                Act::Next => ("⏭".into(), !all.is_empty()),
+                // 1.23.0: drawn as icons over the button (see `icons`).
+                Act::Prev => ((if servidor::active() { "↻" } else { " " }).into(), !all.is_empty()),
+                Act::Next => (" ".into(), !all.is_empty()),
+                Act::Toggle if servidor::active() => {
+                    let current = servidor::current(host);
+                    let enabled = current.is_some() || !all.is_empty();
+                    let label = match current.as_ref() {
+                        Some((_, _, _, true)) => tr!("musica.ui.server_resume"),
+                        Some(_) => tr!("musica.ui.server_pause"),
+                        None => tr!("musica.ui.play"),
+                    };
+                    (label.into(), enabled)
+                }
                 Act::Toggle => ((if playing.is_some() { tr!("musica.ui.stop") } else { tr!("musica.ui.play") }).into(), !all.is_empty()),
                 Act::Tab(t) => {
+                    if t == SERVER_TAB && !servidor::active() {
+                        return None;
+                    }
                     // Icons always; the name too when the tabs are wide enough.
                     let wide = (self.right[2] - 12.0 - GAP * (NTABS as f32 - 1.0)) / NTABS as f32 >= 52.0;
                     (if wide { format!("{} {}", TAB_ICONS[t], tr!(TABS[t])) } else { TAB_ICONS[t].to_string() }, true)
                 }
-                Act::VolDown | Act::SyncDown | Act::SizeDown | Act::RhythmDown | Act::AlphaDown => ("-".into(), true),
-                Act::VolUp | Act::SyncUp | Act::SizeUp | Act::RhythmUp | Act::AlphaUp => ("+".into(), true),
+                Act::VolDown | Act::ServerVolDown | Act::SyncDown | Act::SizeDown | Act::RhythmDown | Act::AlphaDown => ("-".into(), true),
+                Act::VolUp | Act::ServerVolUp | Act::SyncUp | Act::SizeUp | Act::RhythmUp | Act::AlphaUp => ("+".into(), true),
                 Act::SongSyncDown => ("-".into(), playing.is_some()),
                 Act::SongSyncUp => ("+".into(), playing.is_some()),
                 Act::Crossfade => (tr!("musica.ui.crossfade", yes(b("crossfade", true))), true),
@@ -3764,13 +4375,50 @@ mod menu {
                 Act::Place if !world => (tr!("musica.ui.place", option_name("place", &["top", "middle", "bottom"], c("lyrics_place", 2))), true),
                 Act::Context if !world => (tr!("musica.ui.context", yes(b("lyrics_context", true))), true),
                 Act::Place | Act::Context => return None,
-                Act::Mode => ((if world { tr!("musica.ui.mode.world") } else { tr!("musica.ui.mode.screen") }).into(), true),
+                Act::Mode => return None,
                 Act::Lyrics => (tr!("musica.ui.lyrics", yes(b("lyrics", true))), true),
                 Act::Shuffle => (tr!("musica.ui.shuffle", yes(b("shuffle", false))), true),
                 Act::Repeat => (tr!(REPEAT_NAMES[c("repeat", 0).min(2)]).to_string(), true),
                 Act::Widget => (tr!("musica.ui.widget", yes(b("widget", true))), true),
-                Act::Corner => ((if c("widget_corner", 0) == 1 { tr!("musica.ui.corner.right") } else { tr!("musica.ui.corner.left") }).into(), b("widget", true)),
+                Act::Corner => ((if host.setting_f64("widget_x").unwrap_or(0.0) >= 50.0 { tr!("musica.ui.corner.right") } else { tr!("musica.ui.corner.left") }).into(), b("widget", true)),
                 Act::MuteGame => (tr!("musica.ui.mute_game", yes(b("mute_game_music", true))), true),
+                Act::ServerPause => {
+                    let paused = servidor::current(host).is_some_and(|(_, _, _, paused)| paused);
+                    let key = match (servidor::solo(), paused) {
+                        (true, true) => "musica.ui.solo_resume",
+                        (true, false) => "musica.ui.solo_pause",
+                        (false, true) => "musica.ui.server_resume",
+                        (false, false) => "musica.ui.server_pause",
+                    };
+                    (tr!(key).to_string(), servidor::current(host).is_some())
+                }
+                Act::ServerSkip if servidor::solo() => (tr!("musica.ui.solo_next").to_string(), true),
+                Act::ServerSkip => {
+                    let (votes, need) = servidor::vote_status();
+                    (tr!("musica.ui.server_vote_skip", votes, need).to_string(), servidor::current(host).is_some())
+                }
+                Act::QueueRefresh => (tr!("musica.ui.server_refresh").to_string(), servidor::active()),
+                Act::ServerBack => ("⏪ 10s".to_string(), servidor::current(host).is_some()),
+                Act::MenuVolDown => ("-".into(), true),
+                Act::MenuVolUp => ("+".into(), true),
+                Act::ServerWidget => (tr!("musica.ui.server_widget", yes(b("widget", true))), true),
+                Act::WidgetLeft => ("◀".into(), b("widget", true)),
+                Act::JukeboxHere => (tr!("musica.ui.jukebox_here").to_string(), servidor::active()),
+                Act::Solo => (tr!(if servidor::solo() { "musica.ui.solo_on" } else { "musica.ui.solo_off" }).to_string(), servidor::active()),
+                Act::JukeboxClear => (tr!("musica.ui.jukebox_clear").to_string(), servidor::jukebox_set()),
+                Act::WidgetRight => ("▶".into(), b("widget", true)),
+                Act::WidgetUp => ("▲".into(), b("widget", true)),
+                Act::WidgetDown => ("▼".into(), b("widget", true)),
+                Act::QueueDel(r) => {
+                    let queue = servidor::queue();
+                    let item = queue.get(self.server_queue_scroll + r)?;
+                    if !servidor::is_mine(item) {
+                        return None;
+                    }
+                    ("✖".into(), true)
+                }
+                Act::ServerForward => ("10s ⏩".to_string(), servidor::current(host).is_some()),
+                Act::ServerMute => (tr!("musica.ui.server_mute", yes(b("server_mute", false))).to_string(), servidor::active()),
                 Act::Boxed => (tr!("musica.ui.boxed", yes(b("lyrics_box", false))), true),
                 Act::Reset if self.tab == LISTS => return None,
                 Act::Reset => (tr!("musica.ui.reset", tr!(TABS[self.tab]).to_lowercase()), true),
@@ -3856,34 +4504,34 @@ mod menu {
 
         pub fn render(&mut self, host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2], player: &Player) {
             let size = draw.size();
-            if size != self.size {
+            let server_mode = servidor::active();
+            let wanted_tab = if server_mode { SERVER_TAB } else { 0 };
+            if size != self.size || (server_mode && self.tab != SERVER_TAB) || (!server_mode && self.tab == SERVER_TAB) {
+                self.tab = wanted_tab;
                 self.layout(size);
             }
             THEME.store(host.setting_choice("menu_theme").unwrap_or(0) as usize, std::sync::atomic::Ordering::Relaxed);
-            if self.bound.is_none() {
+            if !server_mode && self.bound.is_none() {
                 self.bound = Some(host.all_keybinds());
             }
             let all = songs();
             self.filter(&all);
-            let nlists = player.lists.lists.len();
-            if self.sel >= nlists {
-                self.sel = nlists.saturating_sub(1);
-            }
-            self.pl_len = player.lists.lists.get(self.sel).map_or(0, |l| l.songs.len());
-            self.resolved = match player.lists.lists.get(self.sel) {
-                Some(l) if self.tab == LISTS => playlists::resolve(l, &library(&all)),
-                _ => Vec::new(),
-            };
-            self.pl_scroll_by(0);
-            let adding = self.adding(player);
-            if let Some(f) = self.name_field.and_then(|id| self.widgets.text_field_mut(id)) {
-                if self.tab == LISTS {
-                    f.active = true;
-                    f.rect = self.name_rect;
-                } else {
-                    f.active = false;
-                    f.rect = OFF;
+            if !server_mode {
+                let nlists = player.lists.lists.len();
+                if self.sel >= nlists {
+                    self.sel = nlists.saturating_sub(1);
                 }
+                self.pl_len = player.lists.lists.get(self.sel).map_or(0, |l| l.songs.len());
+                self.resolved = match player.lists.lists.get(self.sel) {
+                    Some(l) if self.tab == LISTS => playlists::resolve(l, &library(&all)),
+                    _ => Vec::new(),
+                };
+                self.pl_scroll_by(0);
+            }
+            let adding = !server_mode && self.adding(player);
+            if let Some(f) = self.name_field.and_then(|id| self.widgets.text_field_mut(id)) {
+                f.active = !server_mode && self.tab == LISTS;
+                f.rect = if f.active { self.name_rect } else { OFF };
             }
             self.full_labels.clear();
             // Rows marked as playing: a ▶ drawn at their left edge, outside the centred label.
@@ -3937,68 +4585,86 @@ mod menu {
                 .filter(|p| p.start.is_some() && p.pause_at.is_none())
                 .and_then(|p| p.song.energy.as_ref().map(|r| r.beat(p.ms(host.millis())).kick))
                 .unwrap_or(0.0);
-            for n in 0..14u32 {
-                let seed = (n as f32 * 12.9898).sin() * 43758.547;
-                let r = seed - seed.floor();
-                let speed = 8.0 + r * 14.0;
-                let ny = h + 10.0 - ((t * speed + r * 900.0) % (h + 30.0));
-                let nx = (r * 997.0 % 1.0) * w + (t * 0.6 + n as f32).sin() * 12.0;
-                let note = ["♪", "♫", "♬", "♩"][(n % 4) as usize];
-                draw.text(note, [nx, ny], argb(mix(th.accent & 0xFFFFFF, 0xFFFFFF, kick * 0.5), 0.10 + 0.25 * kick + 0.08 * r), false);
+            if !server_mode {
+                for n in 0..14u32 {
+                    let seed = (n as f32 * 12.9898).sin() * 43758.547;
+                    let r = seed - seed.floor();
+                    let speed = 8.0 + r * 14.0;
+                    let ny = h + 10.0 - ((t * speed + r * 900.0) % (h + 30.0));
+                    let nx = (r * 997.0 % 1.0) * w + (t * 0.6 + n as f32).sin() * 12.0;
+                    let note = ["♪", "♫", "♬", "♩"][(n % 4) as usize];
+                    draw.text(note, [nx, ny], argb(mix(th.accent & 0xFFFFFF, 0xFFFFFF, kick * 0.5), 0.10 + 0.25 * kick + 0.08 * r), false);
+                }
             }
-            let title = "♪ Show the Lyrics Horizon ♪";
-            let tw = draw.text_width(title);
+            let title = if servidor::active() {
+                tr!("musica.ui.server_app_title").to_string()
+            } else {
+                "♪ Show the Lyrics Horizon ♪".to_string()
+            };
+            let tw = draw.text_width(&title);
             // Its tab sits just above the panels, never above the screen's top edge.
             let ty = (self.left[1] - 14.0).max(4.0);
             draw.fill_gradient([w / 2.0 - tw / 2.0 - 16.0, ty - 2.0, tw / 2.0 + 16.0, 12.0], th.accent & 0x00FF_FFFF, (th.accent & 0x00FF_FFFF) | 0x50000000);
             draw.fill_gradient([w / 2.0, ty - 2.0, tw / 2.0 + 16.0, 12.0], (th.accent & 0x00FF_FFFF) | 0x50000000, th.accent & 0x00FF_FFFF);
-            draw.text(title, [w / 2.0 - tw / 2.0, ty], argb(mix(hsv(t / 6.0), th.title & 0xFFFFFF, 0.35), 1.0), true);
-            // The keys, as little chips under the panels.
-            let [_, ly0, _, lh0] = self.left;
-            // As the player has them bound in Controls; an unbound key has no chip, and when they
-            // don't all fit the last ones are left out.
-            let keys = self.keys.get_or_insert_with(|| {
-                let bound = host.all_keybinds();
-                let what = ["play", "next", "previous", "lyrics", "sooner", "later", "playlist", "photo", "menu"];
-                what.iter()
-                    .filter_map(|&id| {
-                        let x = tr!(&format!("musica.ui.chip.{id}"));
-                        let default = KEYS.iter().find(|(k, _)| *k == id).map(|(_, d)| *d).unwrap_or("");
-                        let label = match bound.iter().find(|k| k.owner == ID && k.id == id) {
-                            Some(k) => key_label(&k.key, k.modifiers),
-                            None => key_label(default, 0),
-                        };
-                        label.map(|l| (l, x))
-                    })
-                    .collect()
-            });
-            let mut keys: Vec<(String, &str)> = keys.clone();
-            let chip_w = |draw: &dyn DrawContext, (k, x): &(String, &str)| draw.text_width(k) + 6.0 + draw.text_width(x) + 4.0 + 6.0;
-            while !keys.is_empty() && keys.iter().map(|c| chip_w(draw, c)).sum::<f32>() >= w - 8.0 {
-                keys.pop();
-            }
-            let total: f32 = keys.iter().map(|c| chip_w(draw, c)).sum();
-            let mut kx = w / 2.0 - total / 2.0;
-            for (k, x) in &keys {
-                kx += chip(draw, kx, ly0 + lh0 + 3.0, k, x);
+            draw.text(&title, [w / 2.0 - tw / 2.0, ty], argb(mix(hsv(t / 6.0), th.title & 0xFFFFFF, 0.35), 1.0), true);
+            if !server_mode {
+                // The keys, as little chips under the panels.
+                let [_, ly0, _, lh0] = self.left;
+                // As the player has them bound in Controls; an unbound key has no chip, and when they
+                // don't all fit the last ones are left out.
+                let keys = self.keys.get_or_insert_with(|| {
+                    let bound = host.all_keybinds();
+                    let what = ["play", "next", "previous", "lyrics", "sooner", "later", "playlist", "photo", "menu"];
+                    what.iter()
+                        .filter_map(|&id| {
+                            let x = tr!(&format!("musica.ui.chip.{id}"));
+                            let default = KEYS.iter().find(|(k, _)| *k == id).map(|(_, d)| *d).unwrap_or("");
+                            let label = match bound.iter().find(|k| k.owner == ID && k.id == id) {
+                                Some(k) => key_label(&k.key, k.modifiers),
+                                None => key_label(default, 0),
+                            };
+                            label.map(|l| (l, x))
+                        })
+                        .collect()
+                });
+                let mut keys: Vec<(String, &str)> = keys.clone();
+                let chip_w = |draw: &dyn DrawContext, (k, x): &(String, &str)| draw.text_width(k) + 6.0 + draw.text_width(x) + 4.0 + 6.0;
+                while !keys.is_empty() && keys.iter().map(|c| chip_w(draw, c)).sum::<f32>() >= w - 8.0 {
+                    keys.pop();
+                }
+                let total: f32 = keys.iter().map(|c| chip_w(draw, c)).sum();
+                let mut kx = w / 2.0 - total / 2.0;
+                for (k, x) in &keys {
+                    kx += chip(draw, kx, ly0 + lh0 + 3.0, k, x);
+                }
             }
             let with_lyrics = all.iter().filter(|s| s.lyrics.is_some()).count();
-            let left_title = tr!("musica.ui.songs_count", all.len());
+            let left_title = if servidor::active() {
+                tr!("musica.ui.server_library_title", all.len()).to_string()
+            } else {
+                tr!("musica.ui.songs_count", all.len()).to_string()
+            };
             panel(draw, self.left, &left_title);
-            match player.lists.active.and_then(|i| player.lists.lists.get(i)) {
+            if self.tab == SERVER_TAB && servidor::active() {
+                panel(draw, self.right, tr!("musica.ui.server_queue_panel"));
+            } else {
+                match player.lists.active.and_then(|i| player.lists.lists.get(i)) {
                 Some(l) => {
                     let width = |t: &str| draw.text_width(t);
                     let head = fit_parts(&width, tr!("musica.ui.now_playing_list"), &l.name, "", self.right[2] - 12.0);
                     panel(draw, self.right, &head);
                 }
                 None => panel(draw, self.right, tr!("musica.ui.now_playing")),
+                }
             }
             // How many have lyrics, at the header's right; shorter, or left out, when tight.
             let [lx, ly, lw, _] = self.left;
-            let room = lw - 18.0 - draw.text_width(&left_title);
-            let count = [tr!("musica.ui.with_lyrics", with_lyrics), format!("{with_lyrics} ♫")].into_iter().find(|c| draw.text_width(c) <= room);
-            if let Some(count) = count {
-                draw.text(&count, [lx + lw - 6.0 - draw.text_width(&count), ly + 4.0], 0xFFC8B8EE, true);
+            if !server_mode {
+                let room = lw - 18.0 - draw.text_width(&left_title);
+                let count = [tr!("musica.ui.with_lyrics", with_lyrics), format!("{with_lyrics} ♫")].into_iter().find(|c| draw.text_width(c) <= room);
+                if let Some(count) = count {
+                    draw.text(&count, [lx + lw - 6.0 - draw.text_width(&count), ly + 4.0], 0xFFC8B8EE, true);
+                }
             }
 
             // Stripes behind the list rows and the playing one highlighted.
@@ -4011,15 +4677,54 @@ mod menu {
                     draw.fill([lx + 3.0, y, lw - 6.0, ROW_H], colour);
                 }
             }
-            // The tab underline.
             let [rx, ry, rw, _] = self.right;
-            let quarter = (rw - 12.0 - GAP * (NTABS as f32 - 1.0)) / NTABS as f32;
-            draw.fill([rx + 6.0 + self.tab as f32 * (quarter + GAP), self.tabs_y + 16.0, quarter, 2.0], th.accent);
-            draw.fill_gradient([rx + 6.0 + self.tab as f32 * (quarter + GAP), self.tabs_y + 18.0, quarter, 2.0], (th.accent & 0x00FF_FFFF) | 0x60000000, th.accent & 0x00FF_FFFF);
+            if !server_mode {
+                // Personal-mode tab underline and selected-tab tint.
+                let quarter = (rw - 12.0 - GAP * (NTABS as f32 - 1.0)) / NTABS as f32;
+                draw.fill([rx + 6.0 + self.tab as f32 * (quarter + GAP), self.tabs_y + 16.0, quarter, 2.0], th.accent);
+                draw.fill_gradient([rx + 6.0 + self.tab as f32 * (quarter + GAP), self.tabs_y + 18.0, quarter, 2.0], (th.accent & 0x00FF_FFFF) | 0x60000000, th.accent & 0x00FF_FFFF);
+            }
 
             let _ = self.widgets.draw(draw, host, mouse);
-            // The tab shown: tinted, so it reads as chosen rather than greyed out.
-            {
+            // 1.23.0: the transport buttons' icons, drawn with real shapes.
+            for &(_, act, [bx, by, bw, bh]) in &self.acts {
+                let c = [bx + bw / 2.0, by + bh / 2.0];
+                let size = (bh * 0.55).min(10.0);
+                match act {
+                    Act::Prev if !server_mode => super::icon(draw, super::Icon::Prev, c, size, 0xFFFFFFFF),
+                    Act::Next => super::icon(draw, super::Icon::Next, c, size, 0xFFFFFFFF),
+                    _ => {}
+                }
+            }
+            // 1.23.0: the now-playing box can be dragged from here with the mouse.
+            if host.setting_bool("widget").unwrap_or(true) {
+                if let Some([x, y, ww, wh]) = super::widget_rect(host, self.size) {
+                    let over = mouse[0] >= x && mouse[0] <= x + ww && mouse[1] >= y && mouse[1] <= y + wh;
+                    let a = if self.dragging.is_some() { 0.9 } else if over { 0.7 } else { 0.4 };
+                    draw.fill([x, y, ww, wh], argb(0x6040A0, a * 0.5));
+                    draw.fill([x, y, ww, 1.0], argb(0xFFFFFF, a));
+                    draw.fill([x, y + wh - 1.0, ww, 1.0], argb(0xFFFFFF, a));
+                    draw.fill([x, y, 1.0, wh], argb(0xFFFFFF, a));
+                    draw.fill([x + ww - 1.0, y, 1.0, wh], argb(0xFFFFFF, a));
+                    let hint = tr!("musica.ui.drag_widget");
+                    let hint = fit_label(&|t: &str| draw.text_width(t), &hint, ww - 6.0);
+                    draw.text(&hint, [x + 4.0, y + wh / 2.0 - 4.0], argb(0xFFFFFF, a.max(0.6)), true);
+                }
+            }
+            // 1.23.0: a server without the mod: say so, instead of waiting for it.
+            // 1.23.1: inside the song list's panel, above its arrows, so it never lands on
+            // the key chips under the panels.
+            if servidor::absent() {
+                let [lx, ly, lw, lh] = self.left;
+                let line = tr!("musica.ui.server_no_mod");
+                let line = fit_label(&|t: &str| draw.text_width(t), &line, lw - 12.0);
+                let tw = draw.text_width(&line);
+                let y = ly + lh - 36.0;
+                draw.fill([lx + 4.0, y - 3.0, lw - 8.0, 13.0], 0x90000000);
+                draw.text(&line, [lx + lw / 2.0 - tw / 2.0, y], argb(0xFFCC66, 1.0), true);
+            }
+            if !server_mode {
+                let quarter = (rw - 12.0 - GAP * (NTABS as f32 - 1.0)) / NTABS as f32;
                 let tab_x = rx + 6.0 + self.tab as f32 * (quarter + GAP);
                 draw.fill([tab_x, self.tabs_y, quarter, 16.0], (th.accent & 0x00FF_FFFF) | 0x38000000);
             }
@@ -4041,8 +4746,14 @@ mod menu {
 
             let centre = lx + lw / 2.0;
             if all.is_empty() {
-                for (i, line) in ["musica.ui.empty.1", "musica.ui.empty.2", "musica.ui.empty.3", "musica.ui.empty.4"].map(|k| tr!(k)).iter().enumerate() {
-                    draw.text(line, [centre - draw.text_width(line) / 2.0, self.list_top + 8.0 + i as f32 * 11.0], 0xFFFFFF55, true);
+                if server_mode {
+                    let line = tr!("musica.ui.server_library_empty");
+                    let line = fit_label(&|t: &str| draw.text_width(t), line, lw - 18.0);
+                    draw.text(&line, [centre - draw.text_width(&line) / 2.0, self.list_top + 8.0], 0xFFFFFF55, true);
+                } else {
+                    for (i, line) in ["musica.ui.empty.1", "musica.ui.empty.2", "musica.ui.empty.3", "musica.ui.empty.4"].map(|k| tr!(k)).iter().enumerate() {
+                        draw.text(line, [centre - draw.text_width(line) / 2.0, self.list_top + 8.0 + i as f32 * 11.0], 0xFFFFFF55, true);
+                    }
                 }
             } else if self.shown.is_empty() {
                 let line = tr!("musica.ui.no_match");
@@ -4107,7 +4818,17 @@ mod menu {
                         _ => (p.song.name.clone(), clock(ms), None),
                     }
                 }
-                None => (tr!("musica.ui.nothing_playing").to_string(), tr!("musica.ui.pick_song").to_string(), None),
+                None => match servidor::current(host) {
+                    // The song is still downloading, decoding or waiting for the others:
+                    // say so instead of a clock that seems to run.
+                    Some((name, _, _, _)) if servidor::status().is_some() => (name, servidor::status().unwrap_or_default(), None),
+                    Some((name, ms, duration, paused)) => {
+                        let time = if paused { format!("{} · {}", clock(ms), tr!("musica.ui.server_paused")) } else { clock(ms) };
+                        let progress = (duration > 0).then_some((ms as f32 / duration as f32).clamp(0.0, 1.0));
+                        (name, time, progress)
+                    }
+                    None => (tr!("musica.ui.nothing_playing").to_string(), tr!("musica.ui.pick_song").to_string(), None),
+                },
             };
             let time = match player.now.as_ref() {
                 Some(p) if p.song.instrumental() => format!("{time}  · {}", tr!("musica.ui.instrumental")),
@@ -4123,9 +4844,17 @@ mod menu {
             draw.fill([cx0 - 1.0, cy0 - 1.0, cover + 2.0, cover + 2.0], th.border);
             draw.fill_gradient([cx0, cy0, cover, cover], argb(hsv(h1), 1.0), argb(mix(hsv(h1 + 0.3), 0x000000, 0.4), 1.0));
             let pulse = 1.0 + 0.25 * kick;
-            let ns = 1.4 * pulse;
-            let nw = draw.text_width("♫") * ns;
-            paint(draw, "♫", cx0 + cover / 2.0 - nw / 2.0, cy0 + cover / 2.0 - 4.0 * ns, ns, 0xFFFFFFFF, true);
+            // 1.23.0: on a server, the cover is the face of who put the song.
+            let cover_face = if server_mode { servidor::current_who().and_then(|w| servidor::face_of(&w)) } else { None };
+            if let Some(uuid) = cover_face {
+                let fs = (cover * (0.85 + 0.1 * kick)).round() as i32;
+                let off = (cover - fs as f32) / 2.0;
+                let _ = draw.gui_paint(&[GuiDraw::PlayerFace { uuid, x: (cx0 + off) as i32, y: (cy0 + off) as i32, size: fs, hat: true, flip: false, color: 0xFFFFFFFF }]);
+            } else {
+                let ns = 1.4 * pulse;
+                let nw = draw.text_width("♫") * ns;
+                paint(draw, "♫", cx0 + cover / 2.0 - nw / 2.0, cy0 + cover / 2.0 - 4.0 * ns, ns, 0xFFFFFFFF, true);
+            }
             let tx = cx0 + cover + 5.0;
             let inner_t = rx + rw - 6.0 - tx;
             let width = |t: &str| draw.text_width(t);
@@ -4155,18 +4884,67 @@ mod menu {
                 draw.fill([rx + 5.0 + inner * f, self.progress_y - 1.0, 2.0, 5.0], 0xFFFFFFFF);
             }
 
+            // Server tab: compact transport controls at the top, then an always-visible queue.
+            if self.tab == SERVER_TAB && servidor::active() {
+                let queue = servidor::queue();
+                self.server_queue_scroll = self.server_queue_scroll.min(queue.len().saturating_sub(self.server_queue_rows));
+                let mut qy = self.server_queue_y;
+                let queue_head = tr!("musica.ui.server_queue_title", queue.len());
+                draw.text(&queue_head, [rx + 6.0, qy], th.title, true);
+                qy += 12.0;
+                if queue.is_empty() {
+                    let hint = tr!("musica.ui.server_queue_empty_ui");
+                    let hint = fit_label(&|t: &str| draw.text_width(t), &hint, rw - 18.0);
+                    draw.text(&hint, [rx + 6.0, qy + 2.0], th.soft, false);
+                } else {
+                    for (i, item) in queue.iter().skip(self.server_queue_scroll).take(self.server_queue_rows).enumerate() {
+                        if qy + QROW > self.right[1] + self.right[3] - 24.0 { break; }
+                        if i % 2 == 0 {
+                            draw.fill([rx + 4.0, qy - 2.0, rw - 8.0, QROW], 0x14FFFFFF);
+                        }
+                        // 1.23.2: who put it, with their face, at the row's right; the song's
+                        // name takes the rest of the row and is cut with "…" when long.
+                        let face = servidor::face_of(&item.who);
+                        let right_edge = rx + rw - 10.0 - ADD_W;
+                        let who = fit_label(&|t: &str| draw.text_width(t), &item.who, (rw * 0.35).max(30.0));
+                        let who_w = if who.is_empty() { 0.0 } else { draw.text_width(&who) };
+                        let face_w = if face.is_some() { 10.0 } else { 0.0 };
+                        let who_x = right_edge - who_w;
+                        if !who.is_empty() {
+                            draw.text(&who, [who_x, qy + 1.0], th.title, false);
+                        }
+                        if let Some(uuid) = face {
+                            let _ = draw.gui_paint(&[GuiDraw::PlayerFace { uuid, x: (who_x - face_w) as i32, y: qy as i32, size: 8, hat: true, flip: false, color: 0xFFFFFFFF }]);
+                        }
+                        let name_room = (who_x - face_w - 6.0) - (rx + 8.0);
+                        let line = format!("{}. {}", self.server_queue_scroll + i + 1, item.name);
+                        let line = fit_label(&|t: &str| draw.text_width(t), &line, name_room.max(20.0));
+                        draw.text(&line, [rx + 8.0, qy + 1.0], th.soft, false);
+                        qy += QROW;
+                    }
+                    if queue.len() > self.server_queue_rows {
+                        let from = self.server_queue_scroll + 1;
+                        let to = (self.server_queue_scroll + self.server_queue_rows).min(queue.len());
+                        let more = format!("{}–{} / {}  ·  ↕", from, to, queue.len());
+                        draw.text(&more, [rx + 8.0, qy + 1.0], th.soft, false);
+                    }
+                }
+            }
+
             for (x, y, act) in self.labels.clone() {
                 if act.tab() != Some(self.tab) {
                     continue;
                 }
-                let world = host.setting_choice("lyrics_mode").unwrap_or(0) == 0;
+                let world = false;
                 let text = match act {
                     Act::VolDown => tr!("musica.ui.volume", host.setting_f64("volume").unwrap_or(100.0).round()),
+                    Act::ServerVolDown => tr!("musica.ui.server_my_volume", host.setting_f64("volume").unwrap_or(100.0).round()),
+                    Act::MenuVolDown => tr!("musica.ui.menu_volume", host.setting_f64("menu_volume").unwrap_or(10.0).round()),
                     Act::SyncDown => {
                         let o = host.setting_f64("lyrics_offset").unwrap_or(0.0) / 1000.0;
                         if o.abs() < 0.001 { tr!("musica.ui.sync_exact").to_string() } else if o > 0.0 { tr!("musica.ui.sync_sooner", format!("{o:.2}")) } else { tr!("musica.ui.sync_later", format!("{:.2}", -o)) }
                     }
-                    Act::SizeDown => tr!("musica.ui.size", format!("{:.1}", host.setting_f64("lyrics_size").unwrap_or(2.0))),
+                    Act::SizeDown => tr!("musica.ui.size", format!("{:.2}", host.setting_f64("lyrics_size").unwrap_or(2.0)).trim_end_matches('0').trim_end_matches('.').to_string()),
                     Act::SongSyncDown => {
                         let o = player.now.as_ref().and_then(|p| player.song_offset.get(&p.song.slot)).copied().unwrap_or(0) as f64 / 1000.0;
                         if player.now.is_none() { tr!("musica.ui.song_sync_none").to_string() } else if o.abs() < 0.001 { tr!("musica.ui.song_sync_exact").to_string() } else if o > 0.0 { tr!("musica.ui.song_sync_sooner", format!("{o:.2}")) } else { tr!("musica.ui.song_sync_later", format!("{:.2}", -o)) }
@@ -4263,6 +5041,30 @@ mod menu {
         pub fn pressed(&mut self, host: &dyn ClientHost, at: [f32; 2], button: i32, modifiers: u32, player: &mut Player) -> bool {
             // A click while a key waits for its new key leaves it as it was.
             self.binding = None;
+            // 1.23.0: a click on the now-playing box (outside the panels) starts moving it.
+            if button == 0 && host.setting_bool("widget").unwrap_or(true) {
+                if let Some([x, y, ww, wh]) = super::widget_rect(host, self.size) {
+                    let inside = at[0] >= x && at[0] <= x + ww && at[1] >= y && at[1] <= y + wh;
+                    let on_button = self.acts.iter().any(|(_, _, [bx, by, bw, bh])| at[0] >= *bx && at[0] <= bx + bw && at[1] >= *by && at[1] <= by + bh);
+                    if inside && !on_button {
+                        self.dragging = Some([at[0] - x, at[1] - y]);
+                        return true;
+                    }
+                }
+            }
+            // 1.19.7: a click on the shared song's progress bar moves it there for everyone.
+            if button == 0 && servidor::active() && self.tab == SERVER_TAB {
+                let [rx, _, rw, _] = self.right;
+                let inner = rw - 12.0;
+                let over_bar = at[0] >= rx + 6.0 && at[0] <= rx + 6.0 + inner && (at[1] - self.progress_y - 1.5).abs() <= 5.0;
+                if over_bar && inner > 0.0 {
+                    if let Some((_, _, duration, _)) = servidor::current(host).filter(|c| c.2 > 0) {
+                        let f = ((at[0] - rx - 6.0) / inner).clamp(0.0, 1.0);
+                        servidor::ask_seek(host, (f as f64 * duration as f64) as i64);
+                        return true;
+                    }
+                }
+            }
             let outcome = self.widgets.mouse_pressed(host, at, button, modifiers);
             if let Outcome::Pressed(id) = outcome {
                 if let Some(&(_, act, _)) = self.acts.iter().find(|(w, _, _)| *w == id) {
@@ -4270,6 +5072,25 @@ mod menu {
                 }
             }
             outcome.handled()
+        }
+
+        /// 1.23.0: the now-playing box follows the mouse; its place is saved as it moves.
+        pub fn drag_widget(&mut self, host: &dyn ClientHost, at: [f32; 2]) -> bool {
+            let Some([gx, gy]) = self.dragging else { return false };
+            let Some([_, _, ww, wh]) = super::widget_rect(host, self.size) else { return true };
+            let [w, h] = self.size;
+            let room_x = (w - ww - 4.0).max(1.0);
+            let room_y = (h - wh - 4.0).max(1.0);
+            let px = ((at[0] - gx - 2.0) / room_x).clamp(0.0, 1.0);
+            let py = ((at[1] - gy - 2.0) / room_y).clamp(0.0, 1.0);
+            let (nx, ny) = ((px * 100.0).round(), (py * 100.0).round());
+            if (host.setting_f64("widget_x").unwrap_or(0.0) - nx as f64).abs() >= 1.0 {
+                host.set_setting(ID, "widget_x", &format!("{nx}"));
+            }
+            if (host.setting_f64("widget_y").unwrap_or(0.0) - ny as f64).abs() >= 1.0 {
+                host.set_setting(ID, "widget_y", &format!("{ny}"));
+            }
+            true
         }
 
         pub fn key(&mut self, host: &dyn ClientHost, key: &str, modifiers: u32, player: &mut Player) -> bool {
@@ -4286,8 +5107,33 @@ mod menu {
                 return true;
             }
             let focused = self.focused_search();
+            // 1.26.0: WASM can't read the system clipboard. Ctrl+V in the search box takes the
+            // link the player sent from the visible companion (mod data folder) instead.
+            if cfg!(target_arch = "wasm32") && focused && modifiers & 2 != 0 && key == "key.keyboard.v" {
+                if let Some(url) = online::staged_url(host) {
+                    if let Some(field) = self.search.and_then(|id| self.widgets.text_field_mut(id)) {
+                        field.set_value(&url);
+                        self.scroll = 0;
+                    }
+                } else {
+                    player.toast(tr!("musica.ui.youtube_paste_empty"));
+                }
+                return true;
+            }
             let naming = self.name_field.is_some() && self.widgets.focused() == self.name_field;
             let outcome = self.widgets.key_pressed(host, key, modifiers);
+            // 1.26.0: a YouTube link + Enter in the search box plays it with the companion.
+            if focused && matches!(outcome, Outcome::Submitted(_)) {
+                let value = self.search.and_then(|id| self.widgets.text_field(id)).map(|f| f.value().to_string()).unwrap_or_default();
+                if value.contains("://") || value.contains("youtu") {
+                    player.start_online(host, &value);
+                    if let Some(f) = self.search.and_then(|id| self.widgets.text_field_mut(id)) {
+                        f.set_value("");
+                    }
+                    self.scroll = 0;
+                    return true;
+                }
+            }
             if naming {
                 // Enter in the name box makes the list.
                 if let Outcome::Submitted(_) = outcome {
@@ -4508,8 +5354,10 @@ mod menu {
                 Act::AddRow(_) | Act::ListPrev | Act::ListNext | Act::NewList | Act::RenameList | Act::UseList | Act::UseAll | Act::DeleteList | Act::PlRow(_) | Act::PlUp(_) | Act::PlDown(_) | Act::PlDel(_) => {
                     self.list_act(host, act, player)
                 }
-                Act::VolDown | Act::VolUp => {
-                    nudge("volume", 100.0, if act == Act::VolUp { 5.0 } else { -5.0 }, 0.0, 100.0);
+                Act::VolDown | Act::VolUp | Act::ServerVolDown | Act::ServerVolUp => {
+                    // A client setting: it changes what this player hears and nothing else.
+                    let up = matches!(act, Act::VolUp | Act::ServerVolUp);
+                    nudge("volume", 100.0, if up { 5.0 } else { -5.0 }, 0.0, 100.0);
                     player.apply_volume(host);
                 }
                 Act::SyncDown | Act::SyncUp => {
@@ -4523,7 +5371,7 @@ mod menu {
                 Act::Layout => cycle("world_layout", 0, LAYOUT_KEYS.len() as u32, 1),
                 Act::Facing => cycle("world_facing", 0, FACING_KEYS.len() as u32, 1),
                 Act::SizeDown | Act::SizeUp => {
-                    nudge("lyrics_size", 2.0, if act == Act::SizeUp { 0.5 } else { -0.5 }, 1.0, 4.0)
+                    nudge("lyrics_size", 2.0, if act == Act::SizeUp { 0.25 } else { -0.25 }, 0.5, 5.0)
                 }
                 Act::DistDown | Act::DistUp => {
                     nudge("lyrics_distance", 5.0, if act == Act::DistUp { 0.5 } else { -0.5 }, 2.0, 12.0)
@@ -4536,9 +5384,28 @@ mod menu {
                 }
                 Act::StyleDown | Act::StyleUp => cycle("lyrics_style", 1, STYLE_KEYS.len() as u32, if act == Act::StyleUp { 1 } else { -1 }),
                 Act::ColorDown | Act::ColorUp => cycle("lyrics_color", 0, COLOR_KEYS.len() as u32, if act == Act::ColorUp { 1 } else { -1 }),
-                Act::Mode => cycle("lyrics_mode", 0, 2, 1),
+                Act::Mode => {}
                 Act::Place => cycle("lyrics_place", 2, 3, 1),
-                Act::Corner => cycle("widget_corner", 0, 2, 1),
+                Act::Corner => {
+                    let right = host.setting_f64("widget_x").unwrap_or(0.0) >= 50.0;
+                    host.set_setting(ID, "widget_x", if right { "0" } else { "100" });
+                }
+                Act::MenuVolDown | Act::MenuVolUp => {
+                    nudge("menu_volume", 10.0, if act == Act::MenuVolUp { 5.0 } else { -5.0 }, 0.0, 100.0);
+                    player.apply_volume(host);
+                }
+                Act::WidgetLeft | Act::WidgetRight => {
+                    nudge("widget_x", 0.0, if act == Act::WidgetRight { 5.0 } else { -5.0 }, 0.0, 100.0)
+                }
+                Act::WidgetUp | Act::WidgetDown => {
+                    nudge("widget_y", 0.0, if act == Act::WidgetDown { 5.0 } else { -5.0 }, 0.0, 100.0)
+                }
+                Act::QueueDel(r) => {
+                    let at = self.server_queue_scroll + r;
+                    if let Some(item) = servidor::queue().get(at).filter(|q| servidor::is_mine(q)) {
+                        servidor::ask_unqueue(host, at, item.id);
+                    }
+                }
                 Act::Lyrics => flip("lyrics", true),
                 Act::Context => flip("lyrics_context", true),
                 Act::Boxed => flip("lyrics_box", false),
@@ -4564,14 +5431,33 @@ mod menu {
                     player.rebuild_order(&all, host.setting_bool("shuffle").unwrap_or(false));
                 }
                 Act::Repeat => cycle("repeat", 0, 3, 1),
-                Act::Widget => flip("widget", true),
+                Act::Widget | Act::ServerWidget => flip("widget", true),
+                Act::JukeboxHere => servidor::ask_jukebox(host, true),
+                Act::Solo => servidor::set_solo(host, !servidor::solo()),
+                Act::JukeboxClear => servidor::ask_jukebox(host, false),
                 Act::MuteGame => flip("mute_game_music", true),
+                Act::ServerPause => servidor::ask_pause(host),
+                Act::ServerSkip => servidor::ask_step(host, 1),
+                Act::ServerBack | Act::ServerForward => {
+                    if let Some((_, pos, _, _)) = servidor::current(host) {
+                        servidor::ask_seek(host, pos + if act == Act::ServerForward { 10_000 } else { -10_000 });
+                    }
+                }
+                Act::QueueRefresh => {
+                    self.server_queue_scroll = 0;
+                    servidor::ask_queue(host);
+                }
+                Act::ServerMute => {
+                    flip("server_mute", false);
+                    player.apply_volume(host);
+                }
                 Act::Reset if self.tab == LISTS => {}
                 Act::Reset => {
                     let defaults: &[(&str, &str)] = match self.tab {
-                        0 => &[("volume", "100"), ("lyrics_offset", "0"), ("shuffle", "false"), ("repeat", "0"), ("widget", "true"), ("widget_corner", "0"), ("crossfade", "true"), ("banner", "true"), ("mute_game_music", "true")],
-                        1 => &[("lyrics", "true"), ("lyrics_mode", "0"), ("lyrics_size", "2"), ("lyrics_opacity", "100"), ("lyrics_distance", "5"), ("lyrics_lines", "3"), ("lyrics_place", "2"), ("lyrics_context", "true"), ("world_layout", "0"), ("world_facing", "0")],
+                        0 => &[("volume", "100"), ("lyrics_offset", "0"), ("shuffle", "false"), ("repeat", "0"), ("widget", "true"), ("widget_corner", "0"), ("widget_x", "0"), ("widget_y", "0"), ("menu_volume", "10"), ("crossfade", "true"), ("banner", "true"), ("mute_game_music", "true"), ("server_mute", "false")],
+                        1 => &[("lyrics", "true"), ("lyrics_size", "2"), ("lyrics_opacity", "100"), ("lyrics_distance", "5"), ("lyrics_lines", "3"), ("lyrics_place", "2"), ("lyrics_context", "true"), ("world_layout", "0"), ("world_facing", "0")],
                         2 => &[("lyrics_style", "1"), ("lyrics_color", "0"), ("lyrics_ttf", "0"), ("lyrics_font", "0"), ("lyrics_box", "false"), ("menu_theme", "0")],
+                        SERVER_TAB => &[],
                         _ => &[("rhythm_fx", "14"), ("rhythm_source", "0"), ("rhythm", "60"), ("visualizer", "0"), ("sparks", "false")],
                     };
                     for (k, v) in defaults {
@@ -4715,14 +5601,21 @@ fn key(id: &str, default: &str) -> KeyRegistration {
 #[mod_api::horizon_mod]
 impl Hooks for Musica {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
-        for s in settings() {
-            let _ = r.register_setting(s);
-        }
-        for (id, default) in KEYS {
-            r.register_key_mapping(key(id, default));
+        servidor::register(r);
+        // 1.25.0: the dedicated server's build has no settings, keys or client hooks:
+        // Horizon refuses a server-side mod that carries what a client must have.
+        #[cfg(not(feature = "servidor-dedicado"))]
+        {
+            for s in settings() {
+                let _ = r.register_setting(s);
+            }
+            for (id, default) in KEYS {
+                r.register_key_mapping(key(id, default));
+            }
         }
     }
 
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn add_client_reload_listeners(&self, _: &dyn ClientHost, event: &mut AddClientReloadListenersEvent<'_>) {
         let add = |l: &mut dyn ClientReloadListeners, name: &str, dir: &str, ext: &str, it: Arc<dyn ClientReloadListener>| {
             if let (Ok(id), Ok(conv)) = (Identifier::parse(&format!("{ID}:{name}")), FileToIdConverter::new(dir, ext)) {
@@ -4735,6 +5628,7 @@ impl Hooks for Musica {
         add(&mut *event.listeners, "info", "info", ".txt", Arc::new(InfoFiles));
     }
 
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         // The mod's text follows the game's language; the key names read again when it changes.
         if lang::sync(&*host) {
@@ -4764,7 +5658,9 @@ impl Hooks for Musica {
             };
             lock(&self.player).toast(msg);
         }
-        if host.consume_click(ID, "menu") && host.mod_screen().is_none() {
+        if host.consume_click(ID, "menu") {
+            // Fuerza la apertura también si Horizon conserva un estado de pantalla
+            // anterior; de lo contrario la tecla se consume y la interfaz no vuelve.
             lock(&self.menu).opened();
             host.mod_screen_open(ID);
         }
@@ -4775,7 +5671,7 @@ impl Hooks for Musica {
             let on = host.setting_bool("lyrics").unwrap_or(true);
             host.set_setting(ID, "lyrics", if on { "false" } else { "true" });
         }
-        let mut player = lock(&self.player);
+        let Some(mut player) = try_lock(&self.player) else { return };
         if lyr {
             let on = host.setting_bool("lyrics").unwrap_or(true);
             player.toast(if on { tr!("musica.ui.lyrics_shown") } else { tr!("musica.ui.lyrics_hidden") });
@@ -4796,16 +5692,26 @@ impl Hooks for Musica {
         } else if prev {
             player.previous(&*host);
         }
+        player.follow_server(&*host);
         player.tick(&*host);
+        SONG_ON.store(player.now.is_some(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // 1.17.0: the server's clock for the shared songs, and the next one when one ends.
+    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        if matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) && host.on(ID) {
+            servidor::server_tick(host);
+        }
     }
 
     // The camera sways side to side with the beat, if the player wants it.
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn camera_roll(&self, host: &dyn ClientHost, event: &mut CameraRollEvent) {
         let amp = host.setting_f64("camera_sway").unwrap_or(0.0) as f32;
         if amp <= 0.0 {
             return;
         }
-        let player = lock(&self.player);
+        let Some(player) = try_lock(&self.player) else { return };
         let Some(p) = &player.now else { return };
         if p.pause_at.is_some() || p.start.is_none() {
             return;
@@ -4818,12 +5724,15 @@ impl Hooks for Musica {
     }
 
     // The game's own music stays quiet while a song plays.
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn music(&self, host: &dyn ClientHost, event: &mut MusicEvent<'_>) {
-        if host.setting_bool("mute_game_music").unwrap_or(true) && lock(&self.player).now.is_some() {
+        // Read from a flag, not the player: this event can fire while client_tick_post holds it.
+        if host.setting_bool("mute_game_music").unwrap_or(true) && SONG_ON.load(std::sync::atomic::Ordering::Relaxed) {
             *event.music = None;
         }
     }
 
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         // 1.14.3: the game stops a mod whose hook takes 100 ms. On slow PCs the first seconds
         // in a world stutter a lot, so the HUD waits 10 s; afterwards a frame that takes too
@@ -4848,22 +5757,46 @@ impl Hooks for Musica {
 
     // ---- the menu (J): its own screen, drawn and clicked through these hooks.
 
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
-        if event.screen.id == "paused" {
-            lock(&self.player).pause_menu_seen = host.millis();
+        // 1.20.0: the music goes down while a screen of the game is open: the pause menu and
+        // everything opened from it (options, video, controls…), chests, furnaces, the
+        // inventory and other interfaces. The chat and this mod's own menu leave it as it is.
+        let quiet_here = !self.my_screen(host, event.screen) && !event.screen.id.contains("chat");
+        if event.screen.id.contains("chat") {
+            CHAT_SEEN.store(host.millis(), std::sync::atomic::Ordering::Relaxed);
+        }
+        if quiet_here {
+            if let Some(mut player) = try_lock(&self.player) {
+                player.in_pause_menus = true;
+                player.pause_menu_seen = host.millis();
+            }
         }
         if !self.my_screen(host, event.screen) {
             return;
         }
-        let player = lock(&self.player);
-        let mut menu = lock(&self.menu);
+        let (Some(player), Some(mut menu)) = (try_lock(&self.player), try_lock(&self.menu)) else { return };
         menu.render(host, &mut *event.draw, event.screen.mouse, &player);
     }
 
+    /// 1.23.0: where the boss bars end, so lyrics at the top of the screen sit below them.
+    #[cfg(not(feature = "servidor-dedicado"))]
+    fn customize_boss_event_progress(&self, host: &dyn ClientHost, event: &mut CustomizeBossEventProgressEvent<'_>) -> Flow {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = host.millis();
+        let bottom = (event.y + event.increment.max(10)).max(0) as u64;
+        // A new frame starts from the first bar; later bars only push the bottom down.
+        let seen = BOSS_SEEN.swap(now, Relaxed);
+        if now != seen || bottom > BOSS_BOTTOM.load(Relaxed) {
+            BOSS_BOTTOM.store(bottom, Relaxed);
+        }
+        Flow::Continue
+    }
+
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
         if self.my_screen(host, event.screen) {
-            let mut player = lock(&self.player);
-            let mut menu = lock(&self.menu);
+            let (Some(mut player), Some(mut menu)) = (try_lock(&self.player), try_lock(&self.menu)) else { return Flow::Continue };
             if menu.pressed(host, event.screen.mouse, event.button, event.modifiers, &mut player) {
                 event.cancelled = true;
             }
@@ -4871,34 +5804,51 @@ impl Hooks for Musica {
         Flow::Continue
     }
 
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn screen_mouse_button_released_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
-        if self.my_screen(host, event.screen) && lock(&self.menu).widgets.mouse_released(event.button).handled() {
+        if self.my_screen(host, event.screen) {
+            if let Some(mut m) = try_lock(&self.menu) {
+                if m.dragging.take().is_some() {
+                    event.cancelled = true;
+                    return Flow::Continue;
+                }
+            }
+        }
+        if self.my_screen(host, event.screen) && try_lock(&self.menu).is_some_and(|mut m| m.widgets.mouse_released(event.button).handled()) {
             event.cancelled = true;
         }
         Flow::Continue
     }
 
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
+        if self.my_screen(host, event.screen) && try_lock(&self.menu).is_some_and(|mut m| m.drag_widget(host, event.screen.mouse)) {
+            event.cancelled = true;
+            return Flow::Continue;
+        }
         if self.my_screen(host, event.screen)
-            && lock(&self.menu).widgets.mouse_dragged(host, event.screen.mouse, event.button).handled()
+            && try_lock(&self.menu).is_some_and(|mut m| m.widgets.mouse_dragged(host, event.screen.mouse, event.button).handled())
         {
             event.cancelled = true;
         }
         Flow::Continue
     }
 
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
         if self.my_screen(host, event.screen) {
-            lock(&self.menu).scroll_at(event.screen.mouse, -event.scroll[1].signum() as i64 * 2);
+            if let Some(mut menu) = try_lock(&self.menu) {
+                menu.scroll_at(event.screen.mouse, -event.scroll[1].signum() as i64 * 2);
+            }
             event.cancelled = true;
         }
         Flow::Continue
     }
 
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
         if self.my_screen(host, event.screen) {
-            let mut player = lock(&self.player);
-            let mut menu = lock(&self.menu);
+            let (Some(mut player), Some(mut menu)) = (try_lock(&self.player), try_lock(&self.menu)) else { return Flow::Continue };
             if menu.key(host, event.key, event.modifiers, &mut player) {
                 event.cancelled = true;
             }
@@ -4906,16 +5856,22 @@ impl Hooks for Musica {
         Flow::Continue
     }
 
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
-        if self.my_screen(host, event.screen) && lock(&self.menu).typed(host, event.c) {
+        if self.my_screen(host, event.screen) && try_lock(&self.menu).is_some_and(|mut m| m.typed(host, event.c)) {
             event.cancelled = true;
         }
         Flow::Continue
     }
 
     // Leaving the world: stop the song.
+    #[cfg(not(feature = "servidor-dedicado"))]
     fn client_player_logging_out(&self, host: &mut dyn ClientHost, _: &mut ClientPlayerLoggingOutEvent) {
-        lock(&self.player).stop(&*host);
+        if let Some(mut player) = try_lock(&self.player) {
+            player.stop(&*host);
+        }
+        SONG_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        servidor::reset();
     }
 }
 
@@ -4951,7 +5907,7 @@ mod tests {
         let mut used = std::collections::BTreeSet::new();
         used.insert("musica.key.category".to_string());
         // Every `musica.*` key written out in the code (the menu's and messages' lines)...
-        for src in [include_str!("lib.rs"), include_str!("lang.rs")] {
+        for src in [include_str!("lib.rs"), include_str!("lang.rs"), include_str!("servidor.rs"), include_str!("online.rs")] {
             for (at, _) in src.match_indices("\"musica.") {
                 let rest = &src[at + 1..];
                 let part = &rest[..rest.find('"').unwrap_or(0)];

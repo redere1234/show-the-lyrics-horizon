@@ -1,0 +1,37 @@
+Show the Lyrics Horizon 1.23.0 — para Horizon Nightly 2026-12-20 (SDK c666da0)
+
+Incluye todo lo de la 1.22.0 (flujo de audio continuo y aviso "Ahora suena"), más:
+
+1. Rocola en el mundo
+   • En la pestaña del servidor (menú J): "Rocola aquí" y "Quitar rocola".
+   • Con la rocola puesta, la música del servidor sale desde ese punto y baja con
+     la distancia; fuera de esa dimensión se oye normal.
+   • Opciones: "Oír la rocola desde su sitio" (cada jugador puede apagarlo) y
+     "Alcance de la rocola" (8 a 96 bloques, 24 por defecto).
+   • La rocola dura mientras el servidor esté encendido.
+
+2. Caras de los jugadores
+   • La cara del skin de quien puso la canción sale en la cola, en la portada de
+     la pestaña del servidor y en el mini reproductor.
+
+3. Mover el mini reproductor con el ratón
+   • Con el menú J abierto, el mini reproductor se ve con un marco ("♪ Arrástrame"):
+     agárralo y suéltalo donde quieras. Las flechas siguen funcionando.
+
+4. Tamaño de la letra más fino
+   • Ahora va de 0,5 a 5 en pasos de 0,25 (antes de 1 a 4 en pasos de 0,5).
+
+5. Iconos dibujados
+   • Anterior y siguiente en el menú, y play/pausa en el mini reproductor, se
+     dibujan con formas en vez de símbolos de la fuente.
+
+6. La letra no tapa nada
+   • Con la letra arriba, baja por debajo de las barras de jefe.
+   • Con la letra abajo, sube mientras el chat está abierto.
+   • Opción: "La letra esquiva barras de jefe y el chat".
+
+7. Servidor sin el mod
+   • Si entras a un servidor que no tiene Música, el menú lo dice en vez de
+     quedarse esperando, y suenan tus canciones.
+
+Nota: es un cambio de protocolo; servidor y clientes necesitan el mismo .hmod 1.23.0.

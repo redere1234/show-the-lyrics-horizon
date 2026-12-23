@@ -1,0 +1,14 @@
+Música 1.19.4 — sincronización de audio y menú de servidor
+
+- Conserva el menú exclusivo de servidor introducido en 1.19.3.
+- El reloj de la canción comienza cuando Horizon informa SoundState::Playing, no mientras el sonido está en Waiting.
+- Se compensa el tiempo transcurrido entre el envío del PCM al motor de audio y el comienzo audible.
+- Las diferencias de sincronización de hasta 700 ms no reinician el audio actual; así se evitan correcciones frecuentes que se oyen como cortes o eco.
+- Los fragmentos PCM siguientes solo se programan mientras el fragmento actual está realmente reproduciéndose.
+- Al activar el modo servidor se detienen de inmediato las pistas personales y sus fundidos pendientes; no se mezclan con la música compartida.
+
+Compilar en el entorno Horizon Nightly 2026-12-13 (SDK 7ec3f5b):
+  cargo horizon-mod build --wasm
+  cargo horizon-mod check target/horizon-mod/musica.hmod
+
+Este ZIP contiene el código fuente; no incluye un .hmod compilado.

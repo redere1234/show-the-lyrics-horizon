@@ -1,0 +1,25 @@
+Música 1.21.0
+=============
+
+Canciones largas (de 1 hora o más)
+- La canción ya no se descodifica entera antes de sonar: solo se prepara lo que va a sonar en
+  los próximos segundos. Una canción de una hora empieza (y se adelanta/atrasa) tan rápido
+  como una de 3 minutos y usa muy poca memoria.
+- Los MP3 se miden sin descodificarlos (duración exacta y saltos instantáneos a cualquier punto).
+- Límite de Horizon: el servidor solo puede leer archivos de hasta 64 MB. Si una canción pesa
+  más, ahora sale un aviso claro una sola vez (con su tamaño) en vez de repetirse cada pocos
+  segundos, el menú sigue funcionando y los demás jugadores no se quedan esperando.
+  Para que quepa, bájale la calidad: 1 hora a 128 kbps ≈ 58 MB.
+
+Cola
+- Botón ✖ en cada canción tuya de la cola para quitarla (solo las tuyas).
+
+Interfaz (vista del servidor)
+- "Volumen en menús: X%": cuánto suena la música con el menú de Esc, cofres, hornos, el
+  inventario y demás interfaces abiertas (por defecto 10%).
+- "Mini reproductor: Sí/No": muestra u oculta el recuadro con el nombre y el tiempo.
+- Flechas ◀ ▲ ▼ ▶ para mover el mini reproductor por la pantalla.
+
+Letras
+- Se quitaron las letras flotantes en el mundo (eran del mod antiguo). Las letras se muestran
+  en pantalla.

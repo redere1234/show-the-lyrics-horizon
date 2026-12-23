@@ -1,0 +1,24 @@
+Show the Lyrics Horizon 1.24.0
+
+Incluye todo lo de la 1.23.2 (aviso del mod mejorado, mini reproductor de ancho
+fijo con nombre deslizante, cola con más espacio y cara de quien puso cada canción).
+
+Nuevo:
+
+• Escuchar por mi cuenta (pestaña del servidor, menú J)
+  - El botón "Escuchar por mi cuenta" te saca del sincronizado: sigues con la
+    misma canción desde el mismo punto, pero ya solo para ti.
+  - Por tu cuenta, la biblioteca del servidor es tuya: un clic en una canción
+    la pone al momento (no va a la cola), "Pausar/Seguir", "Siguiente" y ±10 s
+    solo te afectan a ti. Al terminar una canción sigue la siguiente de la
+    biblioteca (al azar si tienes Aleatorio activado). La letra también sale.
+  - Nadie más oye lo tuyo, y el servidor ya no te espera para empezar canciones.
+  - "Por mi cuenta · Volver con todos" te devuelve a la música compartida, justo
+    por donde va en ese momento.
+
+• Mundo propio = modo original
+  - En un mundo local tuyo (un jugador) el mod funciona en su modo original, con
+    tus canciones de siempre. El modo servidor solo se activa en servidores (y en
+    un mundo abierto a LAN).
+
+Servidor y clientes: el mismo .hmod 1.24.0.

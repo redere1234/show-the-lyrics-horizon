@@ -1,0 +1,26 @@
+Show the Lyrics Horizon 1.23.2
+
+• Quitado el aviso del juego ("Ahora suena" en la esquina). Vuelve el aviso
+  propio del mod, mejorado:
+  - Ya no se encoge con nombres largos: mantiene su tamaño y el nombre se corta
+    con "…" para que nunca se salga de la tarjeta.
+  - En el servidor muestra la cara de quien puso la canción.
+  - Dura un poco más en pantalla.
+
+• Cola del servidor con más espacio:
+  - Los botones empiezan justo debajo de la canción (sin el hueco vacío).
+  - "Mini" y sus cuatro flechas comparten una fila.
+  - Las filas de la cola son más compactas, así caben más canciones.
+  - Cada fila: número y nombre a la izquierda; a la derecha, la cara y el nombre
+    de quien la puso. Los números siguen bien al desplazar la cola.
+
+• Mini reproductor de tamaño fijo:
+  - Ya no se estira con nombres largos: tiene un ancho fijo (más o menos un tercio
+    de la pantalla, como mucho 170 píxeles de la interfaz).
+  - Si el nombre no cabe, se desliza despacio dentro del recuadro (se queda quieto
+    un momento al empezar y vuelve a empezar).
+  - El tiempo y los BPM también se recortan para no salirse.
+
+• Los botones de saltar ±10 s son un poco más anchos para que se lea su texto.
+
+Servidor y clientes: el mismo .hmod 1.23.2.

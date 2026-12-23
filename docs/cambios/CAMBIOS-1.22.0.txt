@@ -1,0 +1,32 @@
+Show the Lyrics Horizon 1.22.0 — para Horizon Nightly 2026-12-20 (SDK c666da0)
+
+Novedades aprovechando la nueva versión de Horizon:
+
+• Música del servidor por flujo de audio continuo (open_audio_stream).
+  Antes la canción se mandaba al mezclador en trozos de 3 a 30 segundos pegados
+  uno tras otro. Ahora es un solo flujo que el decodificador va llenando poco a
+  poco: sin cortes ni "costuras" entre trozos, sin copias grandes dentro de un
+  hook (menos riesgo de pasar los 100 ms) y sin límite de duración al sonar.
+
+• Sincronización más exacta. El mod sabe exactamente qué parte de la canción se
+  está oyendo (lo enviado menos lo que espera en el mezclador), así que la letra
+  y el reloj del servidor van más pegados a lo que suena.
+
+• Cambios de volumen suaves y al instante: el volumen, el silencio local y el
+  volumen en menús (cofre, horno, inventario…) se aplican sobre el flujo sin
+  reiniciar nada.
+
+• F3+T o cambiar de dispositivo de audio: el flujo se vuelve a abrir justo donde
+  iba. Sin saltos hacia adelante ni repeticiones.
+
+• Pausa en un mundo de un jugador: la música se detiene en el punto exacto y
+  sigue desde ahí al volver.
+
+• Aviso del juego al cambiar de canción: el cartel de Minecraft en la esquina
+  ("Ahora suena", como un disco) con la canción y quién la puso. Se puede
+  apagar en Opciones > Mods > Show the Lyrics Horizon > "Aviso del juego al
+  cambiar de canción". Cuando está activo reemplaza la línea pequeña del mod.
+
+Sin cambios:
+• El límite de 64 MB por archivo de Horizon sigue igual en esta versión.
+  Una canción de 1 hora a 128 kbps pesa unos 57,6 MB y entra.

@@ -26,6 +26,9 @@ struct State {
     cur: HashMap<&'static str, &'static str>,
     /// The language `cur` was filled for.
     lang: Option<String>,
+    /// Translation keys still waiting to be queried. Processing is incremental so
+    /// the first client tick never performs hundreds of host calls at once.
+    pending: Vec<&'static str>,
     ticks: u32,
 }
 
@@ -37,6 +40,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         en: parse_lang(EN_US).into_iter().filter(|(k, _)| k.starts_with("musica.")).map(|(k, v)| (leak(k), leak(v))).collect(),
         cur: HashMap::new(),
         lang: None,
+        pending: Vec::new(),
         ticks: 0,
     });
     f(s)
@@ -49,34 +53,44 @@ fn leak(s: String) -> &'static str {
 /// Refills the lines when the player's language changed (checked every second), and every
 /// minute in case a resource pack changed them. Returns true when the language changed.
 pub fn sync(host: &dyn ClientHost) -> bool {
+    // Keep each hook invocation comfortably below Horizon's epoch budget.
+    const BATCH: usize = 12;
     let due = with(|s| {
         s.ticks = s.ticks.wrapping_add(1);
-        s.lang.is_none() || s.ticks % RECHECK_TICKS == 0
+        !s.pending.is_empty() || s.lang.is_none() || s.ticks % RECHECK_TICKS == 0
     });
     if !due {
         return false;
     }
+
     let Some(lang) = host.client_session().client_language() else { return false };
     let (changed, refill, keys) = with(|s| {
         let changed = s.lang.as_deref() != Some(lang.as_str());
         let refill = changed || s.ticks % REFILL_TICKS == 0;
-        let keys: Vec<&'static str> = if refill { s.en.keys().copied().collect() } else { Vec::new() };
+        if refill && s.pending.is_empty() {
+            s.pending = s.en.keys().copied().collect();
+            if changed {
+                s.cur.clear();
+            }
+            s.lang = Some(lang.clone());
+        }
+        let n = s.pending.len().min(BATCH);
+        let keys = s.pending.drain(..n).collect::<Vec<_>>();
         (changed, refill, keys)
     });
-    if !refill {
+    if !refill && keys.is_empty() {
         return false;
     }
-    let got: Vec<(&'static str, String)> = keys.into_iter().filter_map(|k| host.translate(k).filter(|v| v != k).map(|v| (k, v))).collect();
+    let got: Vec<(&'static str, String)> = keys
+        .into_iter()
+        .filter_map(|k| host.translate(k).filter(|v| v != k).map(|v| (k, v)))
+        .collect();
     with(|s| {
-        if changed {
-            s.cur.clear();
-        }
         for (k, v) in got {
             if s.cur.get(k).is_none_or(|old| *old != v) {
                 s.cur.insert(k, leak(v));
             }
         }
-        s.lang = Some(lang);
     });
     changed
 }

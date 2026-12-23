@@ -1,0 +1,16 @@
+Show the Lyrics Horizon 1.25.0
+
+• Entrar a cualquier servidor sin que te saque.
+  Antes el mod era de "ambos lados" (side = "both"), y Horizon rechaza entrar a
+  un servidor que no tiene los mismos mods de ambos lados. Ahora son dos .hmod:
+  - musica-cliente.hmod (side = "client"): Horizon nunca lo compara al entrar,
+    así que entras a cualquier servidor.
+  - musica-servidor.hmod (side = "server"): para el servidor dedicado, sin nada
+    de pantalla, teclas ni opciones (Horizon no deja que un mod de servidor
+    traiga cosas de cliente).
+  Si el servidor tiene Música, el cliente lo detecta y pone solo la lista del
+  servidor y el modo servidor. Si no la tiene, sigue en modo normal.
+
+• compilar-cliente.bat y compilar-servidor.bat hacen cada .hmod con un doble clic.
+
+Incluye todo lo de la 1.24.0 (escuchar por tu cuenta, mundo local en modo original).

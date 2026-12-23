@@ -1,0 +1,12 @@
+Show the Lyrics Horizon 1.23.1 — arreglo urgente de la 1.23.0
+
+• Arreglado: en un servidor CON el mod, el menú J no mostraba la música del
+  servidor y decía "Este servidor no tiene Música". La comprobación nueva del
+  canal daba un falso "no" y el cliente dejaba de saludar al servidor, así que
+  nunca recibía la lista. Ahora el aviso solo sale si el servidor no contesta
+  tras varios intentos (unos 30 segundos) o rechaza el canal.
+
+• Arreglado: ese aviso se encimaba sobre las teclas de abajo del menú. Ahora
+  sale dentro del panel de canciones, encima de las flechas.
+
+Servidor y clientes: el mismo .hmod 1.23.1.

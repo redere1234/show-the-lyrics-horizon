@@ -1,0 +1,10 @@
+Música 1.19.6 — evita reinicios de audio mientras Horizon prepara el PCM
+
+- No informa 0 ms al sincronizador mientras SoundRef sigue en Waiting.
+- Si la misma canción ya fue enviada al mezclador pero aún no empezó, espera en lugar de volver a encolar el PCM en cada tick.
+- La resincronización tolera hasta 1.2 segundos para evitar cortes por pequeños picos de latencia.
+- Conserva la reproducción PCM continua de una sola instancia por canción.
+- Convierte a mono los OGG multicanal que Horizon no puede reproducir directamente; mantiene estéreo cuando el formato es compatible y cabe en memoria.
+- Mantiene descarga por partes, decodificación incremental, caché persistente y la interfaz exclusiva del servidor.
+
+Base de SDK: Horizon Nightly 2026-12-13, 7ec3f5b46c2c.

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Show the Lyrics Horizon · YouTube</title>
+<style>body{font:16px system-ui;background:#171922;color:#eee;max-width:760px;margin:20px auto;padding:0 12px}h1{font-size:21px}#player{width:100%;aspect-ratio:16/9;min-height:270px}input,button,select{font:inherit;padding:8px;margin:4px;background:#282c38;color:#eee;border:1px solid #77808c;border-radius:4px}input{width:40%}select{max-width:100%;width:100%}#status{color:#a7d6ff}small{color:#b4bac6}</style>
+<h1>Show the Lyrics Horizon · YouTube</h1>
+<form id="pasteForm"><input id="pasteUrl" type="url" placeholder="Pega aquí el enlace de YouTube" aria-label="Enlace del video de YouTube" maxlength="512" required><button>Enviar a Minecraft</button></form><p id="pasteStatus" role="status">Luego en Minecraft: J, clic en el buscador, Ctrl+V y Enter.</p><p id="status">Esperando un enlace de YouTube desde Minecraft (J).</p>
+<div id="player"></div>
+<p>Deja esta ventana visible junto a Minecraft y pulsa Play en el reproductor de arriba.</p>
+<p id="metadata"></p><form id="lookup"><input id="artist" placeholder="Artista" required><input id="track" placeholder="Canción" required><button>Buscar letra</button></form>
+<select id="results" aria-label="Resultados de letras"><option>Elige la letra que coincide</option></select>
+<p id="lyricsStatus">La letra se busca sola con el título del video; corrige artista y canción si no acierta.</p>
+<small>Música: YouTube. Letras: LRCLIB. Algunos videos no se pueden insertar.</small>
+<script>
+const base = '/__TOKEN__/';
+const status = document.getElementById('status'), lyricStatus = document.getElementById('lyricsStatus');
+const artist = document.getElementById('artist'), track = document.getElementById('track'), results = document.getElementById('results');
+let player, ready=false, current=null, lrc='', matches=[], playerError='', busy=false, videoTitle='', playerVisible=true, lastSent=null, lastSentAt=0;
+const request = async (route, body) => {
+  const response = await fetch(base+route, body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {});
+  const payload = await response.json(); if (!response.ok) throw Error(payload.error || response.status); return payload;
+};
+function onYouTubeIframeAPIReady(){
+  player = new YT.Player('player',{width:'640',height:'360',playerVars:{origin:location.origin,playsinline:1},events:{
+    onReady:()=>{
+      ready=true;
+      if ('IntersectionObserver' in window) {
+        new IntersectionObserver(entries=>{
+          playerVisible=entries[0].intersectionRatio>=0.5;
+          if (!playerVisible) pause();
+        }, {threshold:[0,0.5,1]}).observe(player.getIframe());
+      }
+    },onError:e=>{playerError='Error de YouTube '+e.data+' (puede que el video no permita insertarse)';status.textContent=playerError;},
+    onStateChange:e=>{if(!current && [1,3].includes(e.data)) player.stopVideo(); else if((document.hidden || !playerVisible) && e.data===1) player.pauseVideo();}
+  }});
+}
+function pause(){if(ready) player.pauseVideo();}
+document.addEventListener('visibilitychange',()=>{if(document.hidden) pause();});
+window.addEventListener('pagehide',pause);
+setInterval(async()=>{
+  if(busy || !ready) return; busy=true;
+  try{
+    const incoming=await request('request');
+    if(!incoming){if(current || [1,3].includes(player.getPlayerState())) player.stopVideo(); current=null;lastSent=null;status.textContent='Esperando a Minecraft (J).';return;}
+    if(current?.key!==incoming.key){
+      current=incoming;lastSent=null;lrc='';matches=[];playerError='';artist.value='';track.value='';results.replaceChildren(new Option('Elige la letra que coincide',''));lyricStatus.textContent='Buscando la letra…';
+            player.cueVideoById(current.video);status.textContent='Pulsa Play en el reproductor de YouTube.';
+      videoTitle='';document.getElementById('metadata').textContent='';
+      const key=current.key;
+      request('metadata',{key}).then(m=>{
+        if(current?.key===key && m.title){videoTitle=m.title;document.getElementById('metadata').textContent='Video: '+m.title+(m.channel?' · '+m.channel:'');autoLyrics(key,m.title,m.channel);}
+      }).catch(()=>{});
+    }
+    if(document.hidden || !playerVisible) pause();
+    const playerState=player.getPlayerState();
+    if ([1,3].includes(playerState)) {
+      const reported=player.getVideoUrl();
+      const actual=reported ? new URL(reported).searchParams.get('v') : null;
+      if (actual && actual !== current.video) {
+        player.stopVideo();lrc='';playerError='Cambiaste de video en YouTube. Envía su enlace desde Minecraft (J).';
+      }
+    }
+    const state=playerError?'error':({1:'playing',2:'paused',3:'buffering',0:'ended'})[player.getPlayerState()]||'waiting';
+    if(!playerError)status.textContent='YouTube · '+state;
+    const title=playerError||(track.value ? [artist.value,track.value].filter(Boolean).join(' - ') : (videoTitle || 'YouTube '+current.video));
+    const report={key:current.key,position:Math.max(0,Math.round((player.getCurrentTime()||0)*1000)),duration:Math.max(0,Math.round((player.getDuration()||0)*1000)),state,title,lrc};
+    // A changed position/state is sent immediately. An unchanged paused state only needs a heartbeat once a second.
+    const previous=lastSent;
+    const changed=!previous || Object.keys(report).some(key=>report[key]!==previous[key]);
+    if (changed || performance.now()-lastSentAt>=1000) {
+      await request('state',report);
+      lastSent=report;lastSentAt=performance.now();
+    }
+  }catch(e){pause();status.textContent=e.message;}finally{busy=false;}
+},200);
+document.getElementById('pasteForm').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const message=document.getElementById('pasteStatus');
+  try {
+    await request('stage',{url:document.getElementById('pasteUrl').value});
+    message.textContent='Enlace listo. En Minecraft: J, clic en el buscador, Ctrl+V y Enter.';
+  } catch(error) { message.textContent=error.message; }
+});
+document.getElementById('lookup').addEventListener('submit',async e=>{
+  e.preventDefault();if(!current)return;const key=current.key;
+  try{await search(key);}catch(e){if(key===current?.key)lyricStatus.textContent=e.message;}
+});
+// Guess "Artist - Song" from the video title (or the channel), search, and pick the synced
+// result closest in length to the video. The player can still correct it by hand.
+function guess(title, channel){
+  let t=title.replace(/\s*[\(\[][^\)\]]*(official|oficial|video|audio|lyric|letra|visualizer|hd|4k|mv)[^\)\]]*[\)\]]/gi,'').replace(/\s*\|.*$/,'').trim();
+  const parts=t.split(/\s+[-–—]\s+/);
+  if(parts.length>=2) return {artist:parts[0].trim(), track:parts.slice(1).join(' - ').replace(/\s+(ft\.?|feat\.?)\s.*$/i,'').trim()};
+  return {artist:(channel||'').replace(/\s*-\s*Topic$/i,'').replace(/VEVO$/i,'').trim(), track:t};
+}
+async function search(key){
+  lyricStatus.textContent='Buscando en LRCLIB…';
+  const found=await request('lyrics',{key,artist:artist.value,track:track.value,duration:player.getDuration()});
+  if(key!==current?.key) return [];
+  matches=found;results.replaceChildren(new Option('Elige la letra que coincide',''));
+  matches.forEach((r,i)=>results.append(new Option(`${r.artist} — ${r.track} (${r.duration}s) ${r.instrumental?'Instrumental':r.lrc?'Sincronizada':'Sin letra sincronizada'}`,i)));
+  lyricStatus.textContent=matches.length?'Elige la grabación que coincide con el video.':'No se encontró nada. Corrige artista y canción.';
+  return matches;
+}
+async function autoLyrics(key,title,channel){
+  const g=guess(title,channel); if(!g.artist||!g.track){lyricStatus.textContent='Escribe artista y canción para buscar la letra.';return;}
+  artist.value=g.artist; track.value=g.track;
+  try{
+    for(let i=0;i<20 && !(player.getDuration()>0);i++) await new Promise(r=>setTimeout(r,250));
+    const list=await search(key); if(key!==current?.key) return;
+    const d=player.getDuration()||0;
+    const best=list.map((r,i)=>({r,i})).filter(x=>x.r.lrc).sort((a,b)=>Math.abs((a.r.duration||0)-d)-Math.abs((b.r.duration||0)-d))[0];
+    if(best && (!d || Math.abs((best.r.duration||0)-d)<=8)){results.value=String(best.i);lrc=best.r.lrc;lyricStatus.textContent='Letra encontrada sola: '+best.r.artist+' — '+best.r.track+'. Cámbiala si no es.';}
+  }catch(e){if(key===current?.key)lyricStatus.textContent=e.message;}
+}
+results.addEventListener('change',()=>{const r=matches[results.value];if(!r)return;lrc=r.lrc;lyricStatus.textContent=r.instrumental?'Instrumental':lrc?'Letra sincronizada elegida.':'Este resultado no tiene letra sincronizada.';});
+</script><script src="https://www.youtube.com/iframe_api"></script>

@@ -1,7 +1,7 @@
 id = "musica"
 name = "Show the Lyrics Horizon"
-version = "1.16.1"
-description = "Play your own songs inside Minecraft with their lyrics floating in time. J opens the menu, M plays, N next, B previous, K lyrics, comma and period shift this song's lyrics, O takes a photo. Your own playlists: in the menu (J), Lists tab; Y switches the playlist that plays. Songs go in the Mi Música resource pack. Every key can be changed in the menu's Keys tab or in Options > Controls. The text follows the game's language (English, Spanish)."
+version = "1.26.0"
+description = "Synchronized lyrics for your own songs, shared server music (visible queue, global pause, skip voting) and, with the optional companion, YouTube videos. J opens the menu; every key can be changed."
 authors = ["Dinorap4009", "Hark"]
 license = "MIT"
 homepage = "https://github.com/redere1234/show-the-lyrics-horizon"
@@ -9,3 +9,4 @@ issues = "https://github.com/redere1234/show-the-lyrics-horizon/issues"
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
+

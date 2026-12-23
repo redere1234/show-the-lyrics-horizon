@@ -1,10 +1,17 @@
 [package]
 name = "mod-musica"
-version = "1.16.1"
+version = "1.26.0"
 edition = "2024"
 
 [dependencies]
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+lewton = "0.10"
+symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
+
+[features]
+default = []
+# 1.25.0: the dedicated server's build (compilar-servidor.bat turns it on).
+servidor-dedicado = []
 
 [package.metadata.horizon]
 sdk = "c666da0ce8ba97d5542e9d321d40f9df10455e29"

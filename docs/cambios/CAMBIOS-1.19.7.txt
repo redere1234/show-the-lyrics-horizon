@@ -1,0 +1,54 @@
+Música 1.19.7 — corrige el cierre por "epoch deadline" (hook de más de 100 ms)
+
+Causa confirmada con el .hmod (backtrace simbolizado)
+- client_tick_post → servidor::play_pcm → play_local_pcm → Runtime::recycle.
+  Se entregaba la canción ENTERA (decenas de MB de PCM) al mezclador en una sola llamada; la
+  copia a través del "wire" del host superaba los 100 ms y Horizon detenía el mod unos segundos
+  después de empezar a sonar (al resincronizar o al reenviar el PCM).
+- Ahora la canción se entrega por segmentos (Stream): empieza con 15 s y se ajusta solo entre
+  3 y 30 s según lo que tarda tu PC en cada entrega. El siguiente segmento se entrega justo
+  antes de que acabe el actual, compensando la latencia de arranque del mezclador (medida en
+  vivo), así la unión queda dentro de ±25 ms. El reloj de la letra sigue continuo.
+- Si el mezclador rechaza un segmento, la canción termina ahí en vez de reintentar cada tick.
+
+Bloqueo de hooks anidados (también corregido)
+- El error dice "Hook, depth 1": Horizon ejecutó un hook del mod DENTRO de otro. Mientras
+  client_tick tenía tomado el estado del cliente (CLIENT) y pedía al juego enviar un payload o
+  reproducir un sonido, Horizon entregaba el payload musica:servidor_musica (o el evento de
+  música) en ese mismo momento. El handler esperaba un Mutex que su propio llamador tenía
+  tomado: nunca lo obtenía, pasaba los 100 ms, Horizon detenía el mod y te desconectaba.
+- Ahora el handler del payload solo deja el mensaje en una bandeja (INBOX) y client_tick lo
+  procesa en el siguiente tick. Ningún hook espera un lock: todos usan try_lock y, si está
+  ocupado, saltan ese frame (dibujo, menú, cámara, teclas). El evento de música lee un flag
+  atómico en lugar del lock del reproductor.
+
+Otra causa posible (también corregida)
+- El decodificador OGG del cliente se detenía solo por reloj (host.millis()). Dentro de un
+  mismo hook ese reloj puede no avanzar, así que el bucle seguía hasta pasar los 100 ms;
+  Horizon detenía el grupo del mod y después el payload musica:servidor_musica fallaba,
+  desconectando al jugador.
+
+Correcciones
+- Decodificación con tope fijo de 64 paquetes Vorbis por tick, además del límite de 6 ms.
+- La última porción decodificada y el envío del PCM al mezclador ya no ocurren en el mismo tick.
+- Al terminar la descarga, el lector OGG se prepara en un tick y empieza a decodificar en el siguiente.
+- Piezas de 256 KiB (antes 768 KiB): cada lectura/escritura de caché y cada payload pesa un tercio.
+- Descarga en paralelo: hasta 4 piezas pedidas a la vez, aceptadas en cualquier orden y unidas en orden.
+  Una pieza perdida o lenta se vuelve a pedir a los 10 s.
+- El handler del payload ya no copia cada pieza dos veces: la mueve a la cola de caché.
+- Lectura de caché: hasta 3 piezas por tick dentro del presupuesto de tiempo.
+- Las piezas se validan por tamaño exacto antes de aceptarlas.
+- Si el mezclador rechaza el PCM, se avisa una vez y no se reintenta cada tick.
+- Una canción del servidor que no arranca tiene 15 s (antes 5 s) y su sonido se detiene al rendirse,
+  evitando que un arranque tardío suene encima del reintento (eco).
+- Servidor: el re-escaneo cada 20 s solo vuelve a leer los .lrc nuevos o modificados; ignora .lrc > 512 KiB.
+- Servidor: la sincronización de reloj cada 5 s ya no reenvía la letra completa a todos.
+
+Notas
+- La caché local cambia de nombre (musica-cache2-…); los archivos musica-cache-… antiguos
+  en horizon-mod-data/musica/ se pueden borrar a mano.
+- Instala el mismo musica.hmod en servidor y clientes.
+
+Compilar con Horizon Nightly 2026-12-13 (SDK 7ec3f5b):
+  cargo horizon-mod build --wasm
+  cargo horizon-mod check target/horizon-mod/musica.hmod

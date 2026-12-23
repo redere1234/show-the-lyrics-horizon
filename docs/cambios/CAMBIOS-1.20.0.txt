@@ -1,0 +1,35 @@
+Música 1.20.0 — servidor sincronizado de verdad, MP3, mover la canción para todos
+
+Nuevo
+- La canción empieza desde 0 para todos: el servidor espera a que cada jugador con el mod la
+  tenga descargada y lista antes de arrancar su reloj (máximo 45 s; quien tarde más entra
+  donde vaya la canción). Mientras tanto el reproductor muestra "Esperando a que todos
+  carguen…" en vez de un reloj que avanza.
+- Mientras baja o se prepara, el cuadro de "sonando" muestra el progreso real de la descarga o
+  de la preparación, no el tiempo de la canción.
+- MP3: pon .mp3 u .ogg en horizon-mod-data/musica/servidor/ (con su .lrc si quieres). La
+  duración de los MP3 la mide el primer cliente que la decodifica y se la manda al servidor.
+- Mover la canción para todos: botones ⏪ 10s y 10s ⏩ junto a "Pausar para todos", o clic en
+  la barra de progreso para saltar a ese punto. Todos los jugadores la escuchan desde ahí y
+  reciben el aviso "<jugador> movió la canción a 1:23". Funciona también con la canción en pausa.
+- Mi volumen: control − / + en la vista del servidor. Solo cambia lo que oyes tú; los demás
+  siguen con su volumen.
+- La música baja al pulsar Esc y sigue baja en todas las pantallas que abras desde ahí
+  (Opciones, Gráficos, Controles, Sonido…); vuelve a su volumen al regresar al juego.
+  También baja dentro de cofres, hornos, el inventario y demás interfaces (el chat no).
+  Se puede desactivar con el ajuste "Bajar la música en menús e interfaces".
+- F3+T ya no adelanta la canción del servidor: si el motor de sonido corta un segmento, la
+  música sigue desde donde iba en vez de saltar al siguiente segmento.
+
+Dependencias
+- Se añade symphonia 0.5 (solo el decodificador MP3, Rust puro). Cargo lo descargará en la
+  primera compilación y actualizará Cargo.lock.
+
+Compatibilidad
+- Servidor y clientes deben usar el mismo musica.hmod (el protocolo añade los mensajes 8 y 9).
+
+Incluye todo lo de 1.19.7 (segmentos PCM, bandeja de payloads, descargas en paralelo).
+
+Compilar con Horizon Nightly 2026-12-13 (SDK 7ec3f5b):
+  cargo horizon-mod build --wasm
+  cargo horizon-mod check target/horizon-mod/musica.hmod

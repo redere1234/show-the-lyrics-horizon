@@ -1,0 +1,29 @@
+Show the Lyrics Horizon — fuente 1.26.0
+
+Este ZIP contiene el proyecto fuente; no es un .hmod compilado.
+Hecho para Horizon Nightly 2026-12-20 (SDK c666da0).
+
+Desde la 1.25.0 hay DOS .hmod (y en la 1.26.0 el companion de YouTube en companion/), uno para cada lado:
+
+  • musica-cliente.hmod  → para tu Minecraft y el de los jugadores.
+    Es un mod de cliente: entras a CUALQUIER servidor sin que te saque.
+    - Servidor con Música: se pone solo la lista del servidor y el modo servidor.
+    - Servidor sin Música: el mod sigue en modo normal con tus canciones.
+    - Tu mundo local: modo original. Si lo abres a LAN, tu mundo hace de
+      servidor de Música para los que entren.
+
+  • musica-servidor.hmod → solo para el servidor dedicado (carpeta del servidor).
+    Los jugadores no lo necesitan para entrar.
+
+Cómo compilarlos (Windows):
+
+  1. Una vez, actualiza la herramienta:
+     cargo install --locked --git https://github.com/horizon-rust/horizon --rev c666da0ce8ba97d5542e9d321d40f9df10455e29 cargo-horizon-mod
+
+  2. Doble clic en compilar-cliente.bat   → sale musica-cliente.hmod
+  3. Doble clic en compilar-servidor.bat  → sale musica-servidor.hmod
+     (cambia el proyecto a modo servidor para compilar y lo deja otra vez en
+     modo cliente al terminar)
+
+Quita el musica.hmod viejo de los dos lados antes de poner los nuevos.
+Las canciones del servidor siguen en horizon-mod-data/musica/servidor/.

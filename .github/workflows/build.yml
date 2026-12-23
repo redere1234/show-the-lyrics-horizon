@@ -13,7 +13,7 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RUST_TOOLCHAIN: "1.99.1"
@@ -32,6 +32,23 @@ jobs:
           python-version: "3.12"
       - name: Versiones, JSON y changelog
         run: python3 .github/scripts/verify.py "${GITHUB_REF_NAME}"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Probar el companion de YouTube
+        run: |
+          node --check companion/server.mjs
+          node --test companion/server.test.mjs
+      - name: Empaquetar el companion
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' horizon-mod.toml | head -1)
+          out="musica-companion-${version}.zip"
+          zip -r "$out" companion -x 'companion/*.test.mjs'
+          echo "COMPANION=$out" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.COMPANION }}
+          path: ${{ env.COMPANION }}
       - name: Builds a compilar
         id: matrix
         env:
@@ -44,11 +61,13 @@ jobs:
           chosen = [b for b in builds if (b["name"] == only if only else b.get("enabled", True))]
           if not chosen:
               raise SystemExit(f"Ningún build coincide con '{only}'")
+          # 1.25.0+: each Horizon build makes two .hmod, one per side.
+          chosen = [dict(b, variant=v) for b in chosen for v in ("cliente", "servidor")]
           print("matrix=" + json.dumps({"include": chosen}))
           PY
 
   build:
-    name: Compilar (${{ matrix.name }})
+    name: Compilar (${{ matrix.name }}, ${{ matrix.variant }})
     needs: verify
     runs-on: ubuntu-latest
     strategy:
@@ -96,17 +115,30 @@ jobs:
           else
             dir=mod
           fi
+          if [ "${{ matrix.variant }}" = "servidor" ]; then
+            sed -i 's/^side = .*/side = "server"/' "$dir/horizon-mod.toml"
+            sed -i 's/^default = .*/default = ["servidor-dedicado"]/' "$dir/Cargo.toml"
+          else
+            sed -i 's/^side = .*/side = "client"/' "$dir/horizon-mod.toml"
+            sed -i 's/^default = .*/default = []/' "$dir/Cargo.toml"
+          fi
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Compilar el mod
         working-directory: ${{ steps.prep.outputs.dir }}
         run: cargo horizon-mod build --wasm
 
+      - name: Pruebas Rust
+        if: matrix.variant == 'cliente'
+        continue-on-error: true
+        working-directory: ${{ steps.prep.outputs.dir }}
+        run: cargo test --lib
+
       - name: Verificar el .hmod
         working-directory: ${{ steps.prep.outputs.dir }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' horizon-mod.toml | head -1)
-          out="musica-${version}${{ matrix.asset_suffix }}.hmod"
+          out="musica-${{ matrix.variant }}-${version}${{ matrix.asset_suffix }}.hmod"
           cp target/horizon-mod/musica.hmod "$GITHUB_WORKSPACE/$out"
           cargo horizon-mod check "$GITHUB_WORKSPACE/$out"
           (cd "$GITHUB_WORKSPACE" && sha256sum "$out" | tee "$out.sha256")
@@ -124,6 +156,8 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -135,7 +169,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.hmod dist/*.sha256 --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/*.hmod dist/*.sha256 dist/*.zip --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.hmod dist/*.sha256 --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" dist/*.hmod dist/*.sha256 dist/*.zip --title "$GITHUB_REF_NAME" --generate-notes
           fi
