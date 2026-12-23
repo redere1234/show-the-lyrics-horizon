@@ -5,11 +5,11 @@
 
   **Letras sincronizadas, música propia y estilo dentro de Minecraft.**
 
-  [![Versión](https://img.shields.io/badge/Horizon-1.26.1-7c3aed?style=for-the-badge)](horizon-mod.toml)
+  [![Versión](https://img.shields.io/badge/Horizon-1.26.2-7c3aed?style=for-the-badge)](horizon-mod.toml)
   [![Último commit](https://img.shields.io/github/last-commit/redere1234/show-the-lyrics-horizon?style=for-the-badge)](https://github.com/redere1234/show-the-lyrics-horizon/commits/main)
   [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-22c55e?style=for-the-badge)](LICENSE)
 
-  <a href="https://github.com/redere1234/show-the-lyrics-horizon/releases/latest">Descargar mod 1.26.1</a>
+  <a href="https://github.com/redere1234/show-the-lyrics-horizon/releases/latest">Descargar mod 1.26.2</a>
   ·
   <a href="#música-de-servidor">Servidores</a>
   ·
@@ -32,7 +32,7 @@ En un servidor con el mod, todos oyen la misma música a la vez (cola visible, p
 
 ### Cómo instalar Mi Música
 
-1. Descarga el mod [`musica-cliente-1.26.1.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest) y el complemento [`MiMusica-1.16.0.zip`](MiMusica-1.16.0.zip).
+1. Descarga el mod [`musica-cliente-1.26.2.hmod`](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest) y el complemento [`MiMusica-1.16.0.zip`](MiMusica-1.16.0.zip).
 2. Extrae `MiMusica-1.16.0.zip`. Dentro encontrarás una carpeta llamada `MiMusica`.
 3. Copia esa carpeta completa dentro de la carpeta `resourcepacks` de Minecraft. También puedes abrirla desde **Opciones → Paquetes de recursos → Abrir carpeta**.
 4. Mete tus canciones en `MiMusica/PON_TUS_CANCIONES_AQUI/`. Se admiten formatos como `mp3`, `m4a`, `wav`, `flac`, `ogg`, `opus`, `webm` y `mp4`.
@@ -47,12 +47,12 @@ Para obtener mejores resultados, usa nombres como `Artista - Título`. Si tienes
 
 Desde la 1.25.0 hay **dos** `.hmod` en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest):
 
-- `musica-cliente-1.26.1.hmod`: para tu Minecraft y el de cada jugador. Es solo de cliente, así que entras a **cualquier** servidor, tenga o no el mod.
-- `musica-servidor-1.26.1.hmod`: solo para la carpeta `horizon-mods` del servidor dedicado. Los jugadores no lo necesitan para entrar.
+- `musica-cliente-1.26.2.hmod`: para tu Minecraft y el de cada jugador. Es solo de cliente, así que entras a **cualquier** servidor, tenga o no el mod.
+- `musica-servidor-1.26.2.hmod`: solo para la carpeta `horizon-mods` del servidor dedicado. Los jugadores no lo necesitan para entrar.
 
 Quita el `musica.hmod` viejo antes de poner el nuevo (solo puede haber uno con el id `musica`).
 
-1. Pon `musica-cliente-1.26.1.hmod` en `%APPDATA%\horizon\horizon-mods`.
+1. Pon `musica-cliente-1.26.2.hmod` en `%APPDATA%\horizon\horizon-mods`.
 2. Abre Horizon y entra en **Opciones → Mods**.
 3. Activa **Show the Lyrics Horizon** y reinicia el juego si Horizon lo solicita.
 4. Instala y activa también el paquete de recursos **Mi Musica** siguiendo los pasos anteriores.
@@ -69,7 +69,7 @@ Quita el `musica.hmod` viejo antes de poner el nuevo (solo puede haber uno con e
 Sincroniza letras con un video de YouTube o YouTube Music. El audio sale del reproductor oficial de YouTube en tu navegador; el mod muestra la letra a tiempo.
 
 1. Instala [Node.js](https://nodejs.org/) 20 o más nuevo (o `winget install OpenJS.NodeJS.LTS`).
-2. Descarga `musica-companion-1.26.1.zip` de Releases, extráelo y abre `Start-Companion.cmd`. Deja esa ventana abierta.
+2. Descarga `musica-companion-1.26.2.zip` de Releases, extráelo y abre `Start-Companion.cmd`. Deja esa ventana abierta.
 3. Se abre una página en tu navegador: pega el enlace del video y pulsa **Enviar a Minecraft**.
 4. En Minecraft: `J`, clic en el buscador, `Ctrl+V` y `Enter` (también puedes escribir el enlace a mano). Pulsa Play en la página.
 5. La letra se busca sola en LRCLIB con el título del video; si no acierta, corrige artista y canción y elige otra.
@@ -117,7 +117,11 @@ MiMusica/
 - `assets/musica/`: fuentes (con sus licencias), idiomas y recursos del mod.
 - `MiMusica-1.16.0.zip`: complemento de recursos necesario para usar música. La versión anterior del complemento (1.15.0) ya no está en el repositorio; tus canciones ya preparadas siguen valiendo con cualquiera de los dos.
 - `.github/`: compilación automática (GitHub Actions). Cada etiqueta `vX.Y.Z` publica su `.hmod` en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest).
-- `musica-cliente-1.26.1.hmod`, `musica-servidor-1.26.1.hmod` y `musica-companion-1.26.1.zip` (en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest)).
+- `musica-cliente-1.26.2.hmod`, `musica-servidor-1.26.2.hmod` y `musica-companion-1.26.2.zip` (en [Releases](https://github.com/redere1234/show-the-lyrics-horizon/releases/latest)).
+
+## Novedades de la versión 1.26.2
+
+- **Servidor:** un jugador sin el mod (Java normal, o alguien que se fue) ya no frena la música. La espera antes de cada canción y los votos para saltar solo cuentan a los jugadores conectados que tienen el mod y escuchan juntos.
 
 ## Novedades de la versión 1.26.1
 

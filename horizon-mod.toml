@@ -1,6 +1,6 @@
 id = "musica"
 name = "Show the Lyrics Horizon"
-version = "1.26.1"
+version = "1.26.2"
 description = "Synchronized lyrics for your own songs, shared server music (visible queue, global pause, skip voting) and, with the optional companion, YouTube videos. J opens the menu; every key can be changed."
 authors = ["Dinorap4009", "Hark"]
 license = "MIT"

@@ -446,6 +446,17 @@ impl Server {
         }
     }
 
+    /// 1.26.2: how many players online have the mod and listen together. Votes and the wait
+    /// before a song count only them: a player without the mod (plain Java, Bedrock through
+    /// Geyser…) or one who left can't hold the music up.
+    fn listening(&mut self, online: &[String]) -> usize {
+        self.listeners.retain(|n| online.contains(n));
+        self.ready.retain(|n| self.listeners.contains(n));
+        let listeners = self.listeners.clone();
+        self.votes.retain(|n| listeners.contains(n));
+        self.listeners.len()
+    }
+
     fn queue_msg(&self, players: usize) -> Down {
         let needed = players.max(1) / 2 + 1;
         let mut text = String::new();
@@ -530,6 +541,11 @@ fn down() -> Option<ToClient<Down>> {
     lock(&DOWN).clone()
 }
 
+/// 1.26.2: the names of the players online now.
+fn online_names(host: &dyn ServerHost) -> Vec<String> {
+    host.players().server_players().iter().map(|p| p.name(host).unwrap_or_default()).filter(|n| !n.is_empty()).collect()
+}
+
 fn broadcast(host: &mut dyn ServerHost, msg: &Down) {
     if let Some(t) = down() {
         let _ = t.send_to_all(host, msg);
@@ -575,7 +591,8 @@ fn serve(req: Up, cx: &mut dyn IPayloadContext) -> Result<(), String> {
             srv.scan(&*host, true);
             let list = srv.list();
             let now = srv.now_msg();
-            let queue = srv.queue_msg(host.players().server_players().len());
+            let listening = srv.listening(&online_names(&*host));
+            let queue = srv.queue_msg(listening);
             let faces = srv.faces_msg();
             let jukebox = srv.jukebox_msg();
             drop(srv);
@@ -607,7 +624,8 @@ fn serve(req: Up, cx: &mut dyn IPayloadContext) -> Result<(), String> {
                 let _ = t.send(host, player, &notice("musica.ui.server_queue_full", &[MAX_QUEUED.to_string()]));
             } else {
                 let place = srv.enqueue(id, &who);
-                let queue = srv.queue_msg(host.players().server_players().len());
+                let listening = srv.listening(&online_names(&*host));
+                let queue = srv.queue_msg(listening);
                 drop(srv);
                 broadcast(host, &notice("musica.ui.server_queued", &[who, name, place.to_string()]));
                 broadcast(host, &queue);
@@ -618,7 +636,7 @@ fn serve(req: Up, cx: &mut dyn IPayloadContext) -> Result<(), String> {
             // votes, and it goes once more than half the players want it gone.
             let Some((id, _, owner)) = srv.now.clone() else { return Ok(()) };
             let name = srv.name_of(id);
-            let players = host.players().server_players().len().max(1);
+            let players = srv.listening(&online_names(&*host)).max(1);
             if !srv.votes.contains(&who) {
                 srv.votes.push(who.clone());
             }
@@ -652,7 +670,8 @@ fn serve(req: Up, cx: &mut dyn IPayloadContext) -> Result<(), String> {
             }
         }
         4 => {
-            let queue = srv.queue_msg(host.players().server_players().len());
+            let listening = srv.listening(&online_names(&*host));
+            let queue = srv.queue_msg(listening);
             drop(srv);
             let _ = t.send(host, player, &queue);
         }
@@ -710,7 +729,8 @@ fn serve(req: Up, cx: &mut dyn IPayloadContext) -> Result<(), String> {
             if !srv.ready.contains(&who) {
                 srv.ready.push(who.clone());
             }
-            if srv.try_start(host.players().server_players().len()) {
+            let listening = srv.listening(&online_names(&*host));
+            if srv.try_start(listening) {
                 let msg = srv.now_msg();
                 drop(srv);
                 broadcast(host, &msg);
@@ -722,7 +742,8 @@ fn serve(req: Up, cx: &mut dyn IPayloadContext) -> Result<(), String> {
             if req.a == 1 {
                 srv.listeners.retain(|n| *n != who);
                 srv.ready.retain(|n| *n != who);
-                if srv.try_start(host.players().server_players().len()) {
+                let listening = srv.listening(&online_names(&*host));
+                if srv.try_start(listening) {
                     let msg = srv.now_msg();
                     drop(srv);
                     broadcast(host, &msg);
@@ -772,7 +793,8 @@ fn serve(req: Up, cx: &mut dyn IPayloadContext) -> Result<(), String> {
             };
             srv.queue.remove(at);
             let name = srv.name_of(id);
-            let queue = srv.queue_msg(host.players().server_players().len());
+            let listening = srv.listening(&online_names(&*host));
+            let queue = srv.queue_msg(listening);
             drop(srv);
             broadcast(host, &queue);
             let _ = t.send(host, player, &notice("musica.ui.server_unqueued", &[name]));
@@ -818,7 +840,7 @@ pub fn server_tick(host: &mut dyn ServerHost) {
     let Some((id, _, _)) = srv.now.clone() else { return };
     if srv.preparing.is_some() {
         // Counting at most as many listeners as players online, those who left don't hold it.
-        let players = host.players().server_players().len();
+        let players = srv.listening(&online_names(&*host));
         if srv.try_start(players) {
             let msg = srv.now_msg();
             drop(srv);
@@ -843,7 +865,8 @@ pub fn server_tick(host: &mut dyn ServerHost) {
         srv.scan(&*host, false);
         srv.advance();
         let msg = srv.now_msg();
-        let queue = srv.queue_msg(host.players().server_players().len());
+        let listening = srv.listening(&online_names(&*host));
+        let queue = srv.queue_msg(listening);
         drop(srv);
         broadcast(host, &msg);
         broadcast(host, &queue);
