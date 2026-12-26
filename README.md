@@ -241,6 +241,24 @@ For better results, name files like `Artist - Title`. If you already have a sync
 
 Every key can be changed in the menu (`J`), **Keys** tab ⌨ (click one and press the new key; `Esc` cancels), or in **Options → Controls → Show the Lyrics Horizon**. The menu and messages follow the game's language (English by default; Spanish for Spain and Mexico).
 
+
+### YouTube (optional)
+Synchronize lyrics with a YouTube or YouTube Music video. The audio plays through the official YouTube player in your browser, while the mod displays the lyrics in real time.
+
+1. Install Node.js 20 or newer (or use `winget install OpenJS.NodeJS.LTS`).
+
+2. Download `musica-companion-1.26.2.zip` from the Releases section, extract it, and run `Start-Companion.cmd`. Keep this window open.
+
+3. A page will open in your browser; paste the video link and click "Send to Minecraft."
+
+4. In Minecraft: press 'J', click the search bar, press Ctrl+V, and hit Enter (you can also type the link manually). Click "Play" on the webpage.
+
+5. The lyrics are automatically fetched from LRCLIB based on the video title. If the result is incorrect, update the artist and song name, then select the correct entry.
+
+Keep the webpage visible (YouTube does not allow playback if the tab is hidden). Press 'M' to stop playback; use the ',' and '.' keys to adjust the delay (settings are saved per video). This feature does not work on servers with shared music. The companion tool only listens locally on your PC (127.0.0.1); it does not request any credentials, nor does it store audio or video content.
+
+
+
 ### What's new in 1.16.1
 
 - Built for Horizon Nightly 2026-12-20 (`c666da0`). No feature changes; `MiMusica-1.16.0.zip` still works.
